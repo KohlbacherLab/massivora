@@ -59,6 +59,40 @@ if(ENABLE_CUDA)
     endif()
 endif()
 
+# --- flash-lbfgs: the GPU L-BFGS behind both plmDCA GPU paths ---
+# Prefer an installed copy (find_package; e.g. `cmake --install` into the conda
+# env), else fetch and build it as part of this project (static, PIC; nothing of
+# it is installed into the wheel). To build against a local checkout instead:
+#   -DFETCHCONTENT_SOURCE_DIR_FLASH_LBFGS=/path/to/flash-lbfgs
+if(ENABLE_CUDA)
+  option(MASSIVORA_FETCH_FLASH_LBFGS
+    "Fetch flash-lbfgs from git if no installed copy is found" ON)
+  set(FLASH_LBFGS_GIT_REPOSITORY "https://github.com/okohlbacher/flash-lbfgs.git"
+      CACHE STRING "Git URL for flash-lbfgs (used only when fetching)")
+  set(FLASH_LBFGS_GIT_TAG "v0.1"
+      CACHE STRING "flash-lbfgs git tag/commit to fetch when not found")
+
+  find_package(flash_lbfgs 0.1 CONFIG QUIET HINTS "$ENV{CONDA_PREFIX}")
+  if(TARGET flash_lbfgs::flash_lbfgs)
+    message(STATUS "massivora: using installed flash-lbfgs ${flash_lbfgs_VERSION} (${flash_lbfgs_DIR})")
+  elseif(MASSIVORA_FETCH_FLASH_LBFGS)
+    include(FetchContent)
+    FetchContent_Declare(flash_lbfgs
+      GIT_REPOSITORY "${FLASH_LBFGS_GIT_REPOSITORY}"
+      GIT_TAG "${FLASH_LBFGS_GIT_TAG}"
+      GIT_SHALLOW TRUE)
+    # As a subproject flash-lbfgs builds neither its tests nor its examples
+    # and generates no install rules.
+    FetchContent_MakeAvailable(flash_lbfgs)
+    message(STATUS "massivora: building flash-lbfgs from ${flash_lbfgs_SOURCE_DIR}")
+  else()
+    message(FATAL_ERROR
+      "flash-lbfgs not found. Install it (cmake --install into a prefix on "
+      "CMAKE_PREFIX_PATH), point -DFETCHCONTENT_SOURCE_DIR_FLASH_LBFGS at a "
+      "checkout, or allow fetching with -DMASSIVORA_FETCH_FLASH_LBFGS=ON.")
+  endif()
+endif()
+
 # --- Python + pybind11 ---
 # scikit-build-core provides the Python hints. Development.Module is the
 # correct component for building extension modules (works in manylinux too).
@@ -355,7 +389,7 @@ if(ENABLE_CUDA)
     pybind11_add_module(plm_cuda ${BINDINGS_SRC}/plm_cuda_py.cu)
     target_include_directories(plm_cuda PRIVATE ${BINDINGS_SRC})
     massivora_cuda(plm_cuda)
-    target_link_libraries(plm_cuda PRIVATE ${MASSIVORA_CUBLAS_TARGET})
+    target_link_libraries(plm_cuda PRIVATE ${MASSIVORA_CUBLAS_TARGET} flash_lbfgs::flash_lbfgs)
     set_property(TARGET plm_cuda PROPERTY POSITION_INDEPENDENT_CODE ON)
 endif()
 
@@ -364,8 +398,9 @@ if(ENABLE_CUDA)
     add_library(cuda_bindings SHARED ${BINDINGS_SRC}/bindings.cu ${BINDINGS_SRC}/plm_batched.cu)
     target_include_directories(cuda_bindings PRIVATE ${BINDINGS_SRC})
     massivora_cuda(cuda_bindings)
-    target_link_libraries(cuda_bindings PRIVATE ${MASSIVORA_CUBLAS_TARGET})
-    # RDC (for cooperative-groups grid.sync in the L-BFGS two-loop)
+    target_link_libraries(cuda_bindings PRIVATE ${MASSIVORA_CUBLAS_TARGET} flash_lbfgs::flash_lbfgs)
+    # Relocatable device code: the L-BFGS two-loop's grid.sync needed it before
+    # the optimiser moved to flash-lbfgs; kept so these kernels compile as before.
     set_property(TARGET cuda_bindings PROPERTY CUDA_SEPARABLE_COMPILATION ON)
     set_property(TARGET cuda_bindings PROPERTY CUDA_RESOLVE_DEVICE_SYMBOLS ON)
 

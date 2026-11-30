@@ -4,7 +4,8 @@ A superfast pipeline for proteome-wide evolutionary coupling screens — a scala
 framework for massive sequence co-evolution analysis.
 
 Massivora ships a native (C++/optional CUDA) core built on **NLopt** and **Eigen**,
-exposed to Python via pybind11. GPU acceleration (via **CuPy**) is **optional**.
+exposed to Python via pybind11. GPU acceleration (via **CuPy**) is **optional**; its
+L-BFGS optimiser is the **[flash-lbfgs](https://github.com/okohlbacher/flash-lbfgs)** library.
 
 ---
 
@@ -41,10 +42,18 @@ The CUDA backend is enabled **automatically** when a CUDA compiler (`nvcc`) is
 on `PATH` — no extra flag needed. Force it on/off with
 `-C cmake.define.ENABLE_CUDA=ON` / `=OFF`.
 
+The CUDA backend needs [flash-lbfgs](https://github.com/okohlbacher/flash-lbfgs).
+The build uses an installed copy if CMake finds one (for example one installed
+into the conda environment with `cmake --install`), and otherwise downloads and
+builds it as part of massivora, which needs `git` and network access. To build
+against a local checkout instead, add
+`-C cmake.define.FETCHCONTENT_SOURCE_DIR_FLASH_LBFGS=/path/to/flash-lbfgs`.
+
 ### 2. pip
 
-Dependencies: `eigen`, `nlopt`, and an **ILP64 BLAS/LAPACK**. Eigen and NLopt
-are fetched and built automatically if they are missing; the BLAS is **not**, so
+Dependencies: `eigen`, `nlopt`, an **ILP64 BLAS/LAPACK**, and for the CUDA backend
+`flash-lbfgs`. Eigen, NLopt and flash-lbfgs are fetched and built automatically if they
+are missing; the BLAS is **not**, so
 install `openblas-ilp64` first — the build stops with instructions if it cannot find one.
 
 If you wish to use the analysis module of massivora, you also need to install `openstructure` manually.
