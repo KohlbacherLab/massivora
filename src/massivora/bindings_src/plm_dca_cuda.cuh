@@ -106,36 +106,17 @@ using flash_lbfgs::kMaxSlots;   /* slot table size */
 constexpr int kThreads  = 256;
 constexpr int kVgradWarps = 8;
 
-/* L-BFGS constants and defaults: identical to cudaOptimizeSite's L-BFGS path
- * (m_corr, eps_f, eps_x; eps_g is Config::eps_g) and LBFGS_Unconstrained's line search. */
-constexpr int   kMCorr         = 8;
-constexpr float kEpsF          = 1e-9f;
-constexpr float kEpsX          = 1e-9f;
-constexpr float kArmijoC1      = 1e-4f;
-constexpr float kBacktrack     = 0.5f;
-constexpr int   kMaxLineEval   = 10;
-constexpr int   kStallPatience = 5;
+/* The slot table of one launch, passed by value: entry e (= blockIdx.y) works
+ * on slot a.slot[e], which currently holds site a.problem[e]. */
+using Batch = flash_lbfgs::Batch;
 
-/* Slot table for one launch, passed by value: entry e (= blockIdx.y) works on
- * slot slot[e], which currently holds site site[e]. */
-struct SlotArgs {
-    int   n;
-    int   slot [kMaxSlots];
-    int   site [kMaxSlots];
-    int   count[kMaxSlots];   /* L-BFGS history length       */
-    int   head [kMaxSlots];   /* ring position of next write */
-    float step [kMaxSlots];   /* line-search step            */
-    int   bank [kMaxSlots];   /* which of the two x/g arrays holds x, g */
-};
-
-/* x and x_trial (and g and g_trial) live in two arrays, P0/P1 and Q0/Q1; a
- * slot's bank bit says which holds the current point. Accepting a step, or
- * committing a site's first evaluation, flips the bit instead of copying the
- * trial vectors over the current ones. */
-#define PLM_X(e)  ((a.bank[e] ? P1 : P0) + (size_t)a.slot[e] * ns)
-#define PLM_XT(e) ((a.bank[e] ? P0 : P1) + (size_t)a.slot[e] * ns)
-#define PLM_G(e)  ((a.bank[e] ? Q1 : Q0) + (size_t)a.slot[e] * ns)
-#define PLM_GT(e) ((a.bank[e] ? Q0 : Q1) + (size_t)a.slot[e] * ns)
+/* The L-BFGS settings: those of cudaOptimizeSite's L-BFGS path (m_corr 8,
+ * eps_g 1e-3, eps_f 1e-9, eps_x 1e-9), which are flash_lbfgs's defaults. */
+inline flash_lbfgs::Options lbfgs_options(int maxeval) {
+    flash_lbfgs::Options o;
+    o.max_iterations = maxeval;
+    return o;
+}
 
 /* =========================================================================
  * Reductions
@@ -168,47 +149,6 @@ __device__ float block_sum(float v) {
 #define PLM_GRID_STRIDE(i, n) \
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < (n); i += gridDim.x * blockDim.x)
 
-/* The per-slot optimizer vectors (x, xt, g, gt, dir, s, y) are laid out with
- * stride ns = n rounded up to a multiple of 4, padding held at zero, so the
- * element-wise kernels below move float4s: 16-byte accesses keep more bytes
- * in flight than scalar loads and reach ~1.2x the bandwidth on an H100 for
- * these streams. Every op below is element-wise or a sum over elements, so a
- * zero pad stays zero and adds nothing to a dot product. */
-__device__ __forceinline__ float4 ld4(const float* p, int i) {
-    return reinterpret_cast<const float4*>(p)[i];
-}
-__device__ __forceinline__ void st4(float* p, int i, float4 v) {
-    reinterpret_cast<float4*>(p)[i] = v;
-}
-/* L-BFGS history element: float, or __half with Config::fp16_history (an
- * APPROXIMATION: it rounds the curvature pairs, halving their traffic; 1.12x). */
-__device__ __forceinline__ float4 ldh4(const __half* p, int i) {
-    const uint2 u = reinterpret_cast<const uint2*>(p)[i];
-    const float2 a = __half22float2(*reinterpret_cast<const __half2*>(&u.x));
-    const float2 b = __half22float2(*reinterpret_cast<const __half2*>(&u.y));
-    return make_float4(a.x, a.y, b.x, b.y);
-}
-__device__ __forceinline__ float4 sth4(__half* p, int i, float4 v) {
-    __half2 a = __floats2half2_rn(v.x, v.y), b = __floats2half2_rn(v.z, v.w);
-    uint2 u;
-    u.x = *reinterpret_cast<unsigned int*>(&a);
-    u.y = *reinterpret_cast<unsigned int*>(&b);
-    reinterpret_cast<uint2*>(p)[i] = u;
-    const float2 fa = __half22float2(a), fb = __half22float2(b);
-    return make_float4(fa.x, fa.y, fb.x, fb.y);     /* the values actually stored */
-}
-__device__ __forceinline__ float4 ldh4(const float* p, int i) {
-    return reinterpret_cast<const float4*>(p)[i];
-}
-__device__ __forceinline__ float4 sth4(float* p, int i, float4 v) {
-    reinterpret_cast<float4*>(p)[i] = v;
-    return v;
-}
-
-__device__ __forceinline__ float dot4(float4 a, float4 b) {
-    return a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
-}
-
 /* =========================================================================
  * Setup / slot lifecycle
  * =========================================================================*/
@@ -228,25 +168,16 @@ __global__ void k_onehot(const signed char* __restrict__ MSA, __half* __restrict
     }
 }
 
-/* x = x_trial = 0: every site starts from zero, and its first trial point is
- * that initial guess. */
-__global__ void k_load(SlotArgs a, float* __restrict__ x, float* __restrict__ xt, int ns) {
-    const size_t base = (size_t)a.slot[blockIdx.y] * ns;
-    const float4 z = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    PLM_GRID_STRIDE(i, ns / 4) {
-        st4(x + base, i, z);
-        st4(xt + base, i, z);
-    }
-}
+/* Every site starts from zero: BatchObjective's default initialize(). */
 
 __device__ __forceinline__ float round_fp16(float v) { return __half2float(__float2half(v)); }
 
 /* Row `site` of J = the site's couplings in fp16, the precision the per-site
  * path keeps its solution in. h is not kept. */
-__global__ void k_store(SlotArgs a, const float* __restrict__ P0, const float* __restrict__ P1,
-                        __half* __restrict__ J, int n, int q, int ns) {
-    const float* xs = PLM_X(blockIdx.y) + q;
-    __half* out = J + (size_t)a.site[blockIdx.y] * (n - q);
+__global__ void k_store(Batch a, const float* __restrict__ x, __half* __restrict__ J,
+                        int n, int q) {
+    const float* xs = x + (size_t)a.slot[blockIdx.y] * n + q;
+    __half* out = J + (size_t)a.problem[blockIdx.y] * (n - q);
     PLM_GRID_STRIDE(i, n - q) out[i] = __float2half(xs[i]);
 }
 
@@ -264,13 +195,12 @@ __global__ void k_store(SlotArgs a, const float* __restrict__ P0, const float* _
  * 32 coupling rows at a time are staged through shared memory and written
  * out transposed, keeping both the reads and the writes coalesced. 1-D block
  * of kThreads. */
-__global__ void k_pack(SlotArgs a, const float* __restrict__ P0, const float* __restrict__ P1,
-                       __half* __restrict__ JT,
+__global__ void k_pack(Batch a, const float* __restrict__ xt, __half* __restrict__ JT,
                        float* __restrict__ h_eval, float* __restrict__ parts,
-                       int n, int q, int K, int ns) {
+                       int n, int q, int K) {
     __shared__ float tile[32][33];
     const int s = a.slot[blockIdx.y];
-    const float* x = PLM_XT(blockIdx.y);
+    const float* x = xt + (size_t)s * n;
     const int Nq = (n - q) / q;
     const int tx = threadIdx.x & 31, ty = threadIdx.x >> 5, ny = blockDim.x >> 5;
     float hh = 0.0f, jj = 0.0f;
@@ -348,207 +278,34 @@ __global__ void k_vgrad(Batch a, const float* __restrict__ E, const float* __res
 
 /* ∇f into each slot's g_trial: ∇J = λJ·J - G, ∇h = gh + 2λh·h, with the
  * self-coupling block i == r held at zero (as on the per-site path). J and h
- * are the fp16-rounded values the GEMMs saw, matching grad_l2. */
-__global__ void k_unpack(SlotArgs a, const float* __restrict__ G,
-                         const float* __restrict__ P0, const float* __restrict__ P1,
+ * are the fp16-rounded values the GEMMs saw, matching grad_l2.
+ *
+ * Block (0, e) also writes the slot's objective, f = PLL + λh·Σh² + ½λJ·ΣJ²
+ * from parts[3s + 0..2]. Every operation is explicitly rounded (no FMA
+ * contraction), so f is exactly the float the host computed from the same
+ * sums when the L-BFGS loop still lived here. */
+__global__ void k_unpack(Batch a, const float* __restrict__ G, const float* __restrict__ xt,
                          const float* __restrict__ h_eval, const float* __restrict__ gh,
-                         float* __restrict__ Q0, float* __restrict__ Q1, int n, int q, int M,
-                         float lambdaH, float lambdaJ, int ns) {
-    const int s = a.slot[blockIdx.y], r = a.site[blockIdx.y];
-    const float* xt = PLM_XT(blockIdx.y);
-    float* gt = PLM_GT(blockIdx.y);
+                         const float* __restrict__ parts, float* __restrict__ gt,
+                         float* __restrict__ f, int n, int q, int M,
+                         float lambdaH, float lambdaJ) {
+    const int s = a.slot[blockIdx.y], r = a.problem[blockIdx.y];
+    const size_t base = (size_t)s * n;
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        const float* p = parts + 3 * s;
+        f[s] = __fadd_rn(p[0], __fadd_rn(__fmul_rn(lambdaH, p[1]),
+                                         __fmul_rn(__fmul_rn(0.5f, lambdaJ), p[2])));
+    }
     PLM_GRID_STRIDE(i, n) {
         if (i < q) {
-            gt[i] = gh[s * q + i] + 2.0f * lambdaH * h_eval[s * q + i];
+            gt[base + i] = gh[s * q + i] + 2.0f * lambdaH * h_eval[s * q + i];
         } else {
             const int j = i - q, k = j / q;
             const size_t off = (size_t)k * M + s * q + (j - k * q);
-            gt[i] = (k / q == r) ? 0.0f
-                                 : lambdaJ * round_fp16(xt[i]) - G[off];
+            gt[base + i] = (k / q == r) ? 0.0f
+                                        : lambdaJ * round_fp16(xt[base + i]) - G[off];
         }
     }
-}
-
-/* =========================================================================
- * Batched L-BFGS vector ops
- * =========================================================================*/
-
-/* The steepest-descent fallback dir = -g. */
-__global__ void k_neg_g(SlotArgs a, float* __restrict__ dir, const float* __restrict__ Q0,
-                        const float* __restrict__ Q1, int ns) {
-    const float* g = PLM_G(blockIdx.y);
-    float* d = dir + (size_t)a.slot[blockIdx.y] * ns;
-    PLM_GRID_STRIDE(i, ns / 4) {
-        const float4 v = ld4(g, i);
-        st4(d, i, make_float4(-v.x, -v.y, -v.z, -v.w));
-    }
-}
-
-/* x_trial = x + step * dir */
-__global__ void k_trial(SlotArgs a, float* __restrict__ P0, float* __restrict__ P1,
-                        const float* __restrict__ dir, int ns) {
-    const float* x = PLM_X(blockIdx.y);
-    float* xt = PLM_XT(blockIdx.y);
-    const float* d0 = dir + (size_t)a.slot[blockIdx.y] * ns;
-    const float step = a.step[blockIdx.y];
-    PLM_GRID_STRIDE(i, ns / 4) {
-        const float4 u = ld4(x, i), d = ld4(d0, i);
-        st4(xt, i, make_float4(u.x + step * d.x, u.y + step * d.y,
-                               u.z + step * d.z, u.w + step * d.w));
-    }
-}
-
-/* Accepted step, one pass: s_k = x_trial - x, y_k = g_trial - g into ring slot
- * head and accumulate s·y, y·y into acc[2s], acc[2s + 1]. The caller commits
- * x <- x_trial and g <- g_trial by flipping the slot's bank bit. */
-template <typename Hist>
-__global__ void k_accept(SlotArgs a, const float* __restrict__ P0, const float* __restrict__ P1,
-                         const float* __restrict__ Q0, const float* __restrict__ Q1,
-                         Hist* __restrict__ sbuf, Hist* __restrict__ ybuf,
-                         float* __restrict__ acc, int ns, int m) {
-    const int e = blockIdx.y, s = a.slot[e];
-    const float *x = PLM_X(e), *xt = PLM_XT(e), *g = PLM_G(e), *gt = PLM_GT(e);
-    Hist* sv = sbuf + ((size_t)s * m + a.head[e]) * ns;
-    Hist* yv = ybuf + ((size_t)s * m + a.head[e]) * ns;
-    float lsy = 0.0f, lyy = 0.0f;
-    PLM_GRID_STRIDE(i, ns / 4) {
-        const float4 xn = ld4(xt, i), gn = ld4(gt, i);
-        const float4 xo = ld4(x, i),  go = ld4(g, i);
-        const float4 sd = make_float4(xn.x - xo.x, xn.y - xo.y, xn.z - xo.z, xn.w - xo.w);
-        const float4 yd = make_float4(gn.x - go.x, gn.y - go.y, gn.z - go.z, gn.w - go.w);
-        const float4 sr = sth4(sv, i, sd), yr = sth4(yv, i, yd);
-        lsy += dot4(sr, yr);
-        lyy += dot4(yr, yr);
-    }
-    lsy = block_sum(lsy);
-    lyy = block_sum(lyy);
-    if (threadIdx.x == 0) {
-        atomicAdd(&acc[2 * s], lsy);
-        atomicAdd(&acc[2 * s + 1], lyy);
-    }
-}
-
-/* rho = 1/(y·s) with the positive-curvature guard of lbfgs_rho, and the
- * initial-Hessian scale γ = (s·y)/(y·y) of the newest pair as in the two-loop. */
-__global__ void k_curvature(SlotArgs a, const float* __restrict__ acc,
-                            float* __restrict__ rho_hist, float* __restrict__ gamma, int m) {
-    const int e = threadIdx.x;
-    if (e >= a.n) return;
-    const int s = a.slot[e];
-    const float sy = acc[2 * s], yy = acc[2 * s + 1];
-    rho_hist[s * m + a.head[e]] = (sy > 1e-12f) ? (1.0f / sy) : 0.0f;
-    gamma[s] = (sy > 1e-12f && yy > 1e-30f) ? (sy / yy) : 1.0f;
-}
-
-/* One step t of the two-loop recursion for every listed slot, dir <- -H·g.
- * A slot with history length c runs steps t = 0 .. 2c; each step fuses the
- * element-wise update that consumes the previous dot with the next dot, so
- * the whole recursion is 2c+1 passes and needs no host round trip:
- *   t = 0        q = -g;                    a1[0] = s_σ0·q   (+ g·g, ‖g‖∞)
- *   0 < t < c    q -= α_{t-1} y_σ(t-1);     a1[t] = s_σt·q
- *   t = c        r = γ(q - α_{c-1} y_σ(c-1)); a2[0] = y_τ0·r
- *   c < t < 2c   r += (α - β) s_τ(j-1);     a2[j] = y_τj·r   (j = t - c)
- *   t = 2c       r += (α - β) s_τ(c-1);     gᵀd = g·r
- * σ_j is the j-th newest pair, τ_j = σ_{c-1-j} the j-th oldest. With c = 0 the
- * single step t = 0 leaves dir = -g. Per-slot scratch sc (2m + 3 floats):
- * [a1 (m), a2 (m), g·g, ‖g‖∞, gᵀd], zeroed before t = 0. */
-template <typename Hist>
-__global__ void k_twoloop(SlotArgs a, int t, const float* __restrict__ Q0,
-                          const float* __restrict__ Q1, float* __restrict__ P0,
-                          float* __restrict__ P1, float* __restrict__ dir,
-                          const Hist* __restrict__ sbuf, const Hist* __restrict__ ybuf,
-                          const float* __restrict__ rho_hist, const float* __restrict__ gamma,
-                          float* __restrict__ scr, int ns, int m) {
-    const int e = blockIdx.y, s = a.slot[e], c = a.count[e], h = a.head[e];
-    if (t > 2 * c) return;
-    const int n4 = ns / 4;
-
-    const size_t base = (size_t)s * ns;
-    const float* gs = PLM_G(e);
-    float*       d  = dir + base;
-    float*       sc = scr + (size_t)s * (2 * m + 3);
-    const Hist* S0 = sbuf + (size_t)s * m * ns;
-    const Hist* Y0 = ybuf + (size_t)s * m * ns;
-    const float* rh = rho_hist + (size_t)s * m;
-    auto sigma = [&](int j) { return (h - 1 - j + 2 * m) % m; };
-
-    if (t == 0) {
-        const Hist* sv = (c > 0) ? S0 + (size_t)sigma(0) * ns : nullptr;
-        float l_dot = 0.0f, l_gg = 0.0f, l_max = 0.0f;
-        PLM_GRID_STRIDE(i, n4) {
-            const float4 gi = ld4(gs, i);
-            st4(d, i, make_float4(-gi.x, -gi.y, -gi.z, -gi.w));
-            l_gg += dot4(gi, gi);
-            l_max = fmaxf(l_max, fmaxf(fmaxf(fabsf(gi.x), fabsf(gi.y)),
-                                       fmaxf(fabsf(gi.z), fabsf(gi.w))));
-            if (c > 0) l_dot -= dot4(ldh4(sv, i), gi);
-        }
-        l_dot = block_sum(l_dot);
-        l_gg  = block_sum(l_gg);
-        l_max = block_max(l_max);
-        if (threadIdx.x == 0) {
-            if (c > 0) atomicAdd(&sc[0], l_dot);
-            atomicAdd(&sc[2 * m], l_gg);
-            atomicMax(reinterpret_cast<int*>(&sc[2 * m + 1]), __float_as_int(l_max));
-        }
-        return;
-    }
-
-    float l = 0.0f;
-    float* out;
-    if (t < c) {
-        const int sp = sigma(t - 1);
-        const float alpha = rh[sp] * sc[t - 1];
-        const Hist* yp = Y0 + (size_t)sp * ns;
-        const Hist* sv = S0 + (size_t)sigma(t) * ns;
-        PLM_GRID_STRIDE(i, n4) {
-            const float4 dv = ld4(d, i), y = ldh4(yp, i);
-            const float4 qv = make_float4(dv.x - alpha * y.x, dv.y - alpha * y.y,
-                                          dv.z - alpha * y.z, dv.w - alpha * y.w);
-            st4(d, i, qv);
-            l += dot4(ldh4(sv, i), qv);
-        }
-        out = &sc[t];
-    } else if (t == c) {
-        const int sp = sigma(c - 1);                 /* newest-last == oldest */
-        const float alpha = rh[sp] * sc[c - 1];
-        const float gm = gamma[s];
-        const Hist* yp = Y0 + (size_t)sp * ns;
-        PLM_GRID_STRIDE(i, n4) {
-            const float4 dv = ld4(d, i), y = ldh4(yp, i);
-            const float4 rv = make_float4(gm * (dv.x - alpha * y.x), gm * (dv.y - alpha * y.y),
-                                          gm * (dv.z - alpha * y.z), gm * (dv.w - alpha * y.w));
-            st4(d, i, rv);
-            l += dot4(y, rv);
-        }
-        out = &sc[m];
-    } else {
-        const int j  = t - c;                        /* 1 .. c */
-        const int tp = sigma(c - j);                 /* τ_{j-1} */
-        const float coef = rh[tp] * sc[c - j] - rh[tp] * sc[m + j - 1];
-        const Hist* sp = S0 + (size_t)tp * ns;
-        const Hist* dvh = (j < c) ? Y0 + (size_t)sigma(c - 1 - j) * ns : nullptr;
-        /* The last pass also writes the trial point x + dir: with history the
-         * step is 1 (z.step is 1 once iter > 0, and c > 0 implies iter > 0).
-         * A slot that then needs the -g fallback gets k_trial again. */
-        const bool fuse = (j == c);
-        const float* xs = fuse ? PLM_X(e) : nullptr;
-        float* xts = fuse ? PLM_XT(e) : nullptr;
-        PLM_GRID_STRIDE(i, n4) {
-            const float4 d0 = ld4(d, i), sx = ldh4(sp, i);
-            const float4 rv = make_float4(d0.x + coef * sx.x, d0.y + coef * sx.y,
-                                          d0.z + coef * sx.z, d0.w + coef * sx.w);
-            st4(d, i, rv);
-            l += dot4(dvh ? ldh4(dvh, i) : ld4(gs, i), rv);
-            if (fuse) {
-                const float4 u = ld4(xs, i);
-                st4(xts, i, make_float4(u.x + rv.x, u.y + rv.y, u.z + rv.z, u.w + rv.w));
-            }
-        }
-        out = (j < c) ? &sc[m + j] : &sc[2 * m + 2];
-    }
-    l = block_sum(l);
-    if (threadIdx.x == 0) atomicAdd(out, l);
 }
 
 /* =========================================================================
@@ -713,9 +470,7 @@ struct Stats {
 struct Config {
     float lambdaH = 0.01f;
     float lambdaJ = 0.01f;
-    int   maxeval = 200;    // L-BFGS iterations per site (couple.maxit)
-    float eps_g = 1e-3f;    // stop on ‖∇f‖∞ ≤ eps_g (couple.eps_g)
-    bool  fp16_history = false;  // L-BFGS s/y history in fp16 (couple.fp16_history; approximation)
+    int   maxeval = 100;    // L-BFGS iterations per site
     int   site_batch = 24;  // upper bound on sites in lockstep (see Session::slots)
 };
 
@@ -888,17 +643,10 @@ private:
 
 namespace detail {
 
-struct SlotState {
-    int   site  = -1;      /* -1: free */
-    bool  fresh = false;   /* pending evaluation is at the initial guess */
-    int   iter = 0, ls = 0, stall = 0, head = 0, count = 0;
-    int   bank = 0;        /* see SlotArgs::bank */
-    float step = 0.0f, f_cur = 0.0f, gtd = 0.0f;
-};
-
-/* One pair's batched L-BFGS, over buffers its Session carved from the pair's
- * arena. Throws on any CUDA error; the Session sorts out what it means. */
-struct Solver {
+/* The pseudo-likelihood of every active slot's trial point, for
+ * flash_lbfgs::BatchedSolver: one pair of GEMMs, q*S columns wide, per round.
+ * Throws on any CUDA error; the Session sorts out what it means. */
+struct PllObjective final : flash_lbfgs::BatchObjective {
     /* borrowed from the Session */
     cublasHandle_t handle = nullptr;       /* bound to the Session's stream */
     int            num_sm = 1;
@@ -906,53 +654,46 @@ struct Solver {
     /* problem */
     const signed char* MSA = nullptr;      /* (B, N) device */
     const float*       W = nullptr;        /* (B,)   device */
-    int   B = 0, N = 0, q = 0, maxeval = 0;
-    float eps_g = 0.0f;
-    bool  fp16_history = false;            /* s/y rings in __half (Config::fp16_history) */
+    int   B = 0, N = 0, q = 0;
     float lambdaH = 0.0f, lambdaJ = 0.0f;
 
     /* geometry */
-    int m = kMCorr, S = 0, n = 0, K = 0, M = 0;
-    int ns = 0;                            /* slot stride of the optimizer vectors: n rounded up to 4 */
+    int S = 0, n = 0, K = 0, M = 0;
 
     /* device buffers */
     __half *X = nullptr, *JT = nullptr, *V = nullptr, *J = nullptr;
     float  *E = nullptr, *G = nullptr, *h_eval = nullptr;
-    float  *x = nullptr, *xt = nullptr, *g = nullptr, *gt = nullptr, *dir = nullptr;
-    void   *sbuf = nullptr, *ybuf = nullptr;  /* float or __half (fp16_history) */
-    float  *rho = nullptr, *gamma = nullptr;
-    float  *scratch = nullptr, *parts = nullptr, *gh = nullptr, *acc = nullptr, *scr = nullptr;
+    float  *scratch = nullptr, *parts = nullptr, *gh = nullptr;
 
     size_t scratch_floats() const { return (size_t)(3 * S + S * q); }
 
     int vec_blocks(int entries) const {
-        const int want = (ns + kThreads * 4 - 1) / (kThreads * 4);
+        const int want = (n + kThreads * 4 - 1) / (kThreads * 4);
         const int cap  = std::max(1, (num_sm * 8) / std::max(1, entries));
         return std::max(1, std::min(want, cap));
     }
     dim3 vec_grid(const Batch& a) const { return dim3(vec_blocks(a.size), a.size); }
 
-    void add(SlotArgs& a, int s) const {
-        const SlotState& z = st[s];
-        const int e = a.n++;
-        a.slot[e] = s; a.site[e] = z.site; a.count[e] = z.count;
-        a.head[e] = z.head; a.step[e] = z.step; a.bank[e] = z.bank;
-    }
+    void evaluate(const Batch& ev, const float* xt, float* gt, float* f,
+                  cudaStream_t stream) override;
 
-    void evaluate(int n_active);
-    void move_slot(int src, int dst);
-    void optimize();
+    /* site r's couplings into row r of J */
+    void finalize(const Batch& done, const float* x, const flash_lbfgs::Result*,
+                  cudaStream_t stream) override {
+        k_store<<<vec_grid(done), kThreads, 0, stream>>>(done, x, J, n, q);
+    }
 };
 
-inline void Solver::evaluate(int n_active) {
-    SlotArgs ev{};
-    for (int s = 0; s < n_active; ++s) add(ev, s);
-    const int Me = round_up(q * n_active, 8);
+/* The active slots are always 0 .. size-1, so the GEMMs span exactly the
+ * live columns. */
+inline void PllObjective::evaluate(const Batch& ev, const float* xt, float* gt, float* f,
+                                   cudaStream_t stream) {
+    const int Me = round_up(q * ev.size, 8);
     const float one = 1.0f, zero = 0.0f;
 
     PLM_CUDA(cudaMemsetAsync(scratch, 0, scratch_floats() * sizeof(float), stream));
-    const int pack_x = std::max(1, std::min((N * q + 31) / 32, (num_sm * 8) / std::max(1, ev.n)));
-    k_pack<<<dim3(pack_x, ev.n), kThreads, 0, stream>>>(ev, x, xt, JT, h_eval, parts, n, q, K, ns);
+    const int pack_x = std::max(1, std::min((N * q + 31) / 32, (num_sm * 8) / std::max(1, ev.size)));
+    k_pack<<<dim3(pack_x, ev.size), kThreads, 0, stream>>>(ev, xt, JT, h_eval, parts, n, q, K);
 
     /* GEMM 1 (col-major view): E^T (Me × B) = JT^T (Me × K) · X^T (K × B).
      * Both operands K-major ("TN"). */
@@ -971,187 +712,7 @@ inline void Solver::evaluate(int n_active) {
                             &zero, G, CUDA_R_32F, M, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
 
     k_unpack<<<vec_grid(ev), kThreads, 0, stream>>>(
-        ev, G, x, xt, h_eval, gh, g, gt, n, q, M, lambdaH, lambdaJ, ns);
-}
-
-/* Move an active slot's optimizer state into a free slot so active slots stay
- * contiguous and the GEMMs only span live columns once the queue drains.
- * Both banks of x and g move: which array of each pair holds the current
- * point depends on the slot's bank bit, which moves with st[]. */
-inline void Solver::move_slot(int src, int dst) {
-    const size_t v = (size_t)ns * sizeof(float),
-                 h = (size_t)m * ns * (fp16_history ? sizeof(__half) : sizeof(float));
-    float* vecs[] = {x, xt, g, gt, dir};
-    for (float* p : vecs)
-        PLM_CUDA(cudaMemcpyAsync(p + (size_t)dst * ns, p + (size_t)src * ns, v,
-                                 cudaMemcpyDeviceToDevice, stream));
-    char *sb = static_cast<char*>(sbuf), *yb = static_cast<char*>(ybuf);
-    PLM_CUDA(cudaMemcpyAsync(sb + dst * h, sb + src * h, h, cudaMemcpyDeviceToDevice, stream));
-    PLM_CUDA(cudaMemcpyAsync(yb + dst * h, yb + src * h, h, cudaMemcpyDeviceToDevice, stream));
-    PLM_CUDA(cudaMemcpyAsync(rho + dst * m, rho + src * m, m * sizeof(float),
-                             cudaMemcpyDeviceToDevice, stream));
-    PLM_CUDA(cudaMemcpyAsync(gamma + dst, gamma + src, sizeof(float),
-                             cudaMemcpyDeviceToDevice, stream));
-    st[dst] = st[src];
-    st[src] = SlotState();
-}
-
-/* All N sites, S at a time; site r's couplings end up in row r of J. */
-inline void Solver::optimize() {
-    tally = Stats{};
-    tally.slots = S;
-    const int sw = scr_width();
-    {
-        const long long total = (long long)B * K;
-        const int blocks = (int)std::min<long long>((total + 255) / 256, 65535LL * 16);
-        k_onehot<<<blocks, 256, 0, stream>>>(MSA, X, B, N, q, K);
-    }
-
-    /* ---- Fill the slots with the first sites ---- */
-    st.assign(S, SlotState());
-    int next_site = 0, n_active = 0;
-    {
-        SlotArgs la{};
-        for (int s = 0; s < S && next_site < N; ++s, ++n_active) {
-            st[s].site = next_site++;
-            st[s].fresh = true;
-            add(la, s);
-        }
-        k_load<<<vec_grid(la), kThreads, 0, stream>>>(la, x, xt, ns);
-    }
-
-    std::vector<int> finished;
-    while (n_active > 0) {
-        /* ---- 1. f and ∇f at the pending trial point of every active slot ---- */
-        evaluate(n_active);
-        PLM_CUDA(cudaMemcpyAsync(h_scr, parts, (size_t)3 * n_active * sizeof(float),
-                                 cudaMemcpyDeviceToHost, stream));
-        PLM_CUDA(cudaGetLastError());
-        PLM_CUDA(cudaStreamSynchronize(stream));
-        ++tally.rounds;
-        tally.evals += n_active;
-
-        /* ---- 2. Armijo test / first-evaluation bookkeeping, per site ---- */
-        SlotArgs accept{}, need_dir{}, trial{};
-        finished.clear();
-        for (int s = 0; s < n_active; ++s) {
-            SlotState& z = st[s];
-            const float* p = h_scr + 3 * s;
-            const float f = p[0] + (lambdaH * p[1] + 0.5f * lambdaJ * p[2]);
-            if (z.fresh) {
-                z.fresh = false;
-                z.f_cur = f;
-                z.bank ^= 1;                    /* commit g <- g_trial (x == x_trial) */
-                if (maxeval <= 0) { finished.push_back(s); ++tally.max_iter; }
-                else              add(need_dir, s);
-                continue;
-            }
-            if (f <= z.f_cur + kArmijoC1 * z.step * z.gtd) {
-                add(accept, s);                 /* writes ring slot z.head */
-                z.bank ^= 1;                    /* commit x <- x_trial, g <- g_trial */
-                z.head = (z.head + 1) % m;
-                if (z.count < m) ++z.count;
-                const float f_prev = z.f_cur;
-                z.f_cur = f;
-                ++z.iter;
-                if (fabsf(f_prev - z.f_cur) <= kEpsF * (fabsf(z.f_cur) + 1.0f)) ++z.stall;
-                else                                                            z.stall = 0;
-                if (z.stall >= kStallPatience) { finished.push_back(s); ++tally.stalled; }
-                else if (z.iter >= maxeval)    { finished.push_back(s); ++tally.max_iter; }
-                else                           add(need_dir, s);
-            } else {
-                z.step *= kBacktrack;
-                ++z.ls;
-                if (z.step < kEpsX || z.ls >= kMaxLineEval) { finished.push_back(s); ++tally.ls_failed; }
-                else                                        add(trial, s);
-            }
-        }
-
-        if (accept.n) {
-            if (fp16_history)
-                k_accept<<<vec_grid(accept), kThreads, 0, stream>>>(
-                    accept, x, xt, g, gt, (__half*)sbuf, (__half*)ybuf, acc, ns, m);  /* old bank */
-            else
-                k_accept<<<vec_grid(accept), kThreads, 0, stream>>>(
-                    accept, x, xt, g, gt, (float*)sbuf, (float*)ybuf, acc, ns, m);
-            k_curvature<<<1, kMaxSlots, 0, stream>>>(accept, acc, rho, gamma, m);
-        }
-
-        /* ---- 3. New search direction for sites starting an iteration ---- */
-        if (need_dir.n) {
-            PLM_CUDA(cudaMemsetAsync(scr, 0, (size_t)S * sw * sizeof(float), stream));
-            int cmax = 0;
-            for (int e = 0; e < need_dir.n; ++e) cmax = std::max(cmax, need_dir.count[e]);
-            for (int t = 0; t <= 2 * cmax; ++t) {
-                if (fp16_history)
-                    k_twoloop<<<vec_grid(need_dir), kThreads, 0, stream>>>(
-                        need_dir, t, g, gt, x, xt, dir, (const __half*)sbuf, (const __half*)ybuf,
-                        rho, gamma, scr, ns, m);
-                else
-                    k_twoloop<<<vec_grid(need_dir), kThreads, 0, stream>>>(
-                        need_dir, t, g, gt, x, xt, dir, (const float*)sbuf, (const float*)ybuf,
-                        rho, gamma, scr, ns, m);
-            }
-            PLM_CUDA(cudaMemcpyAsync(h_scr, scr, (size_t)n_active * sw * sizeof(float),
-                                     cudaMemcpyDeviceToHost, stream));
-            PLM_CUDA(cudaGetLastError());
-            PLM_CUDA(cudaStreamSynchronize(stream));
-
-            SlotArgs fallback{};
-            for (int e = 0; e < need_dir.n; ++e) {
-                const int s = need_dir.slot[e];
-                SlotState& z = st[s];
-                const float* sc = h_scr + (size_t)s * sw;
-                const float gg = sc[2 * m], ginf = sc[2 * m + 1];
-                if (ginf <= eps_g) { finished.push_back(s); ++tally.converged; continue; }
-                float gtd = (z.count > 0) ? sc[2 * m + 2] : -gg;
-                const bool fb = !(gtd < 0.0f);
-                if (fb) { add(fallback, s); gtd = -gg; }
-                z.gtd  = gtd;
-                z.step = (z.iter == 0) ? fminf(1.0f, 1.0f / (ginf + 1e-12f)) : 1.0f;
-                z.ls   = 0;
-                /* with history the last two-loop pass already wrote x + dir */
-                if (z.count == 0 || fb) add(trial, s);
-            }
-            if (fallback.n)
-                k_neg_g<<<vec_grid(fallback), kThreads, 0, stream>>>(fallback, dir, g, gt, ns);
-        }
-        if (trial.n)
-            k_trial<<<vec_grid(trial), kThreads, 0, stream>>>(trial, x, xt, dir, ns);
-
-        /* ---- 4. Retire finished sites, refill from the queue, compact ---- */
-        if (!finished.empty()) {
-            std::sort(finished.begin(), finished.end());
-            SlotArgs done{}, load{};
-            for (int s : finished) {
-                add(done, s);
-                tally.iterations += st[s].iter;
-                tally.f_sum += st[s].f_cur;
-            }
-            k_store<<<vec_grid(done), kThreads, 0, stream>>>(done, x, xt, J, n, q, ns);
-            for (int s : finished) {
-                st[s] = SlotState();
-                if (next_site < N) {
-                    st[s].site = next_site++;
-                    st[s].fresh = true;
-                    add(load, s);
-                }
-            }
-            if (load.n)
-                k_load<<<vec_grid(load), kThreads, 0, stream>>>(load, x, xt, ns);
-
-            int lo = 0, hi = n_active - 1;
-            for (;;) {
-                while (lo <= hi && st[lo].site >= 0) ++lo;
-                while (hi > lo && st[hi].site < 0) --hi;
-                if (lo >= hi) break;
-                move_slot(hi, lo);
-            }
-            n_active = 0;
-            while (n_active < S && st[n_active].site >= 0) ++n_active;
-        }
-    }
-    PLM_CUDA(cudaGetLastError());
+        ev, G, xt, h_eval, gh, parts, gt, f, n, q, M, lambdaH, lambdaJ);
 }
 
 }  // namespace detail
@@ -1205,22 +766,14 @@ public:
     // share of the persisting L2 set-aside -- past that the two-loop recursion
     // runs from DRAM and extra sites mostly add traffic -- but never below 8
     // sites, where the GEMMs get narrow.
-    //
-    // Deep alignments are the exception: each round streams the (B, N*q)
-    // one-hot X through both GEMMs once for all S sites, so for B >= kDeepB
-    // the GEMMs gain more from width than the two-loop loses to the L2, and
-    // site_batch is kept. Measured on an H100 (helpy55, site_batch 24): 1.12x
-    // at B = 7.5k up to 1.32x at B = 10-24k; 0.89x at B = 2.4k.
-    static constexpr int kDeepB = 5000;
-
     static int slots(int device, int B, int N, int q, int site_batch, double l2_share) {
-        int S = std::max(1, std::min({site_batch, N, detail::kMaxSlots}));
+        (void)B;
+        int S = std::max(1, std::min({site_batch, N, flash_lbfgs::kMaxSlots}));
         const size_t set_aside = l2_set_aside(device_props(device));
-        if (set_aside > 0 && B < kDeepB) {
+        if (set_aside > 0) {
             const double share = std::min(1.0, std::max(0.0, l2_share));
             const size_t n = (size_t)q + (size_t)N * q * q;
-            const size_t ns = (n + 3) & ~(size_t)3;     /* padded slot stride */
-            const int fit = (int)(share * (double)set_aside / (double)(ns * sizeof(float)));
+            const int fit = (int)(share * (double)set_aside / (double)(n * sizeof(float)));
             S = std::min(S, std::max(8, fit));
         }
         return S;
@@ -1240,8 +793,9 @@ public:
              + (size_t)B * K * sizeof(__half)                           // X
              + K * M * (sizeof(__half) + sizeof(float))                 // JT, G
              + (size_t)B * M * (sizeof(__half) + sizeof(float))         // V, E
-             + (size_t)S * ((n + 3) & ~(size_t)3) * sizeof(float) * (5 + 2 * m)  // x, xt, g, gt, dir, s, y (padded)
-             + (size_t)S * (2 * q + 3 * m + 9) * sizeof(float)          // h, rho, gamma, scratch
+             + flash_lbfgs::BatchedSolver::workspace_bytes(              // the L-BFGS state:
+                   (int)n, S, detail::lbfgs_options(1))                 //   x, xt, g, gt, dir, s, y, ...
+             + (size_t)S * (2 * q + 3) * sizeof(float)                  // h, PLL sums, ∇h
              + (size_t)N * Nqq * sizeof(__half)                         // J
              + std::min(Nqq * N, kChunk) * sizeof(float)                // couplings_into staging
              + (size_t)N * N * sizeof(float)                            // FN
@@ -1325,9 +879,8 @@ inline bool Session::settle() noexcept {
 // Pin [base, base + bytes) in this Session's share of the persisting L2 set-
 // aside for the kernels on its stream: the search directions, which every
 // two-loop step reads and rewrites while streaming one history vector past
-// them. Below kDeepB slots() sized the pair so they fit; a deep pair's
-// directions can exceed the share, and the window then covers only its first
-// part. Best effort: without set-aside L2 the pair just runs unpinned.
+// them. slots() sized the pair so they fit. Best effort: without set-aside L2
+// the pair just runs unpinned.
 inline void Session::set_l2_window(void* base, size_t bytes) {
     if (props_.max_persist == 0 || props_.max_window == 0 || l2_share_ <= 0.0) return;
     const size_t share = (size_t)(l2_share_ * (double)l2_set_aside(props_));
@@ -1481,21 +1034,17 @@ inline void Session::run_pair(PairArena& arena, const int8_t* MSA, const double*
     // between threads.
     PLM_CUDA(cudaSetDevice(device_));
 
-    Solver sv;
-    sv.stream  = stream_;
-    sv.handle  = handle_;
-    sv.num_sm  = props_.sm;
-    sv.B = B; sv.N = N; sv.q = q;
-    sv.maxeval = cfg.maxeval;
-    sv.eps_g   = cfg.eps_g;
-    sv.fp16_history = cfg.fp16_history;
-    sv.lambdaH = cfg.lambdaH;
-    sv.lambdaJ = cfg.lambdaJ;
-    sv.S = slots(device_, B, N, q, cfg.site_batch, l2_share_);
-    sv.n = q + N * q * q;
-    sv.ns = (sv.n + 3) & ~3;
-    sv.K = round_up(N * q, 8);
-    sv.M = round_up(q * sv.S, 8);
+    PllObjective obj;
+    obj.handle  = handle_;
+    obj.num_sm  = props_.sm;
+    obj.B = B; obj.N = N; obj.q = q;
+    obj.lambdaH = cfg.lambdaH;
+    obj.lambdaJ = cfg.lambdaJ;
+    obj.S = slots(device_, B, N, q, cfg.site_batch, l2_share_);
+    obj.n = q + N * q * q;
+    obj.K = round_up(N * q, 8);
+    obj.M = round_up(q * obj.S, 8);
+    const flash_lbfgs::Options opt = lbfgs_options(cfg.maxeval);
     const size_t Nqq = (size_t)N * q * q;
 
     // ---- Stage the alignment and the weights. A state outside 0 .. q-1
@@ -1522,49 +1071,45 @@ inline void Session::run_pair(PairArena& arena, const int8_t* MSA, const double*
     obj.MSA = dMSA;
     obj.W   = dW;
 
-    // ---- Solver buffers ----
-    const size_t Sn = (size_t)sv.S * sv.ns;
-    sv.X      = arena.get<__half>((size_t)B * sv.K);
-    sv.JT     = arena.get<__half>((size_t)sv.K * sv.M);
-    sv.V      = arena.get<__half>((size_t)B * sv.M);
-    sv.E      = arena.get<float>((size_t)B * sv.M);
-    sv.G      = arena.get<float>((size_t)sv.K * sv.M);
-    sv.h_eval = arena.get<float>((size_t)sv.S * q);
-    sv.x      = arena.get<float>(Sn);
-    sv.xt     = arena.get<float>(Sn);
-    sv.g      = arena.get<float>(Sn);
-    sv.gt     = arena.get<float>(Sn);
-    sv.dir    = arena.get<float>(Sn);
-    if (sv.fp16_history) {
-        sv.sbuf = arena.get<__half>(Sn * sv.m);
-        sv.ybuf = arena.get<__half>(Sn * sv.m);
-    } else {
-        sv.sbuf = arena.get<float>(Sn * sv.m);
-        sv.ybuf = arena.get<float>(Sn * sv.m);
-    }
-    sv.rho    = arena.get<float>((size_t)sv.S * sv.m);
-    sv.gamma  = arena.get<float>((size_t)sv.S);
-    sv.scratch = arena.get<float>(sv.scratch_floats());
-    sv.scr    = arena.get<float>((size_t)sv.S * sv.scr_width());
-    sv.J      = arena.get<__half>((size_t)N * Nqq);
-    sv.parts  = sv.scratch;
-    sv.gh     = sv.parts + 3 * sv.S;
-    sv.acc    = sv.gh + sv.S * q;
+    // ---- Objective buffers ----
+    obj.X       = arena.get<__half>((size_t)B * obj.K);
+    obj.JT      = arena.get<__half>((size_t)obj.K * obj.M);
+    obj.V       = arena.get<__half>((size_t)B * obj.M);
+    obj.E       = arena.get<float>((size_t)B * obj.M);
+    obj.G       = arena.get<float>((size_t)obj.K * obj.M);
+    obj.h_eval  = arena.get<float>((size_t)obj.S * q);
+    obj.scratch = arena.get<float>(obj.scratch_floats());
+    obj.J       = arena.get<__half>((size_t)N * Nqq);
+    obj.parts   = obj.scratch;
+    obj.gh      = obj.parts + 3 * obj.S;
     // Pool memory comes back as the last pair left it. The GEMMs read all of
     // JT and V, including padding and the columns of idle slots, so those
     // must at least be finite; everything else is written before it is read.
-    PLM_CUDA(cudaMemsetAsync(sv.JT, 0, (size_t)sv.K * sv.M * sizeof(__half), stream_));
-    PLM_CUDA(cudaMemsetAsync(sv.V, 0, (size_t)B * sv.M * sizeof(__half), stream_));
-    // The float4 kernels also run over each slot's zero pad [n, ns): k_unpack
-    // writes only the first n of g_trial, so the pads of g, g_trial and dir
-    // start at zero and every element-wise op keeps them there.
-    for (float* p : {sv.g, sv.gt, sv.dir})
-        PLM_CUDA(cudaMemsetAsync(p, 0, Sn * sizeof(float), stream_));
-    sv.h_scr = static_cast<float*>(hScr_.reserve((size_t)sv.S * sv.scr_width() * sizeof(float)));
+    PLM_CUDA(cudaMemsetAsync(obj.JT, 0, (size_t)obj.K * obj.M * sizeof(__half), stream_));
+    PLM_CUDA(cudaMemsetAsync(obj.V, 0, (size_t)B * obj.M * sizeof(__half), stream_));
 
-    set_l2_window(sv.dir, Sn * sizeof(float));
-    sv.optimize();
-    clear_l2_window();
+    // ---- The batched L-BFGS, on memory from this pair's arena and the
+    // Session's pinned staging, so it allocates nothing itself (allocating
+    // page-locked memory would synchronise the device). ----
+    const size_t ws_bytes = flash_lbfgs::BatchedSolver::workspace_bytes(obj.n, obj.S, opt);
+    void* ws = arena.get<char>(ws_bytes);
+    const size_t hs_bytes = flash_lbfgs::BatchedSolver::host_workspace_bytes(obj.S, opt);
+    void* hs = hScr_.reserve(hs_bytes);
+    flash_lbfgs::BatchStats bs;
+    try {
+        flash_lbfgs::BatchedSolver solver(obj.n, obj.S, opt, stream_, ws, ws_bytes, hs, hs_bytes);
+        set_l2_window(solver.directions(), solver.directions_bytes());
+        {
+            const long long total = (long long)B * obj.K;
+            const int blocks = (int)std::min<long long>((total + 255) / 256, 65535LL * 16);
+            k_onehot<<<blocks, 256, 0, stream_>>>(obj.MSA, obj.X, B, N, q, obj.K);
+        }
+        bs = solver.solve(obj, N);
+        clear_l2_window();
+    } catch (const flash_lbfgs::OutOfMemory& e) {
+        throw OutOfMemory(e.what());
+    }
+    PLM_CUDA(cudaGetLastError());
 
     if (score_out) finish_score(arena, obj.J, N, q, score_out);
     if (J_out) {

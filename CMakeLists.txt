@@ -69,7 +69,7 @@ if(ENABLE_CUDA)
     "Fetch flash-lbfgs from git if no installed copy is found" ON)
   set(FLASH_LBFGS_GIT_REPOSITORY "https://github.com/okohlbacher/flash-lbfgs.git"
       CACHE STRING "Git URL for flash-lbfgs (used only when fetching)")
-  set(FLASH_LBFGS_GIT_TAG "v0.1"
+  set(FLASH_LBFGS_GIT_TAG "v0.1.1"
       CACHE STRING "flash-lbfgs git tag/commit to fetch when not found")
 
   find_package(flash_lbfgs 0.1 CONFIG QUIET HINTS "$ENV{CONDA_PREFIX}")
