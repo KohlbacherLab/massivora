@@ -72,7 +72,7 @@ if(ENABLE_CUDA)
   set(FLASH_LBFGS_GIT_TAG "v0.1.1"
       CACHE STRING "flash-lbfgs git tag/commit to fetch when not found")
 
-  find_package(flash_lbfgs 0.1 CONFIG QUIET HINTS "$ENV{CONDA_PREFIX}")
+  find_package(flash_lbfgs 0.1.1 CONFIG QUIET HINTS "$ENV{CONDA_PREFIX}")
   if(TARGET flash_lbfgs::flash_lbfgs)
     message(STATUS "massivora: using installed flash-lbfgs ${flash_lbfgs_VERSION} (${flash_lbfgs_DIR})")
   elseif(MASSIVORA_FETCH_FLASH_LBFGS)
