@@ -160,8 +160,8 @@ def _too_many_failures_local(cfg, command):
         ).fetchone()[0] or 0)
 
         workable = cursor.execute(
-            f"SELECT 1 FROM {table} WHERE status NOT IN (?, ?) AND id >= ? AND id < ? LIMIT 1",
-            (STATUS['DONE'], STATUS['FAILED'], idx_start, idx_end),
+            f"SELECT 1 FROM {table} WHERE status NOT IN (?, ?, ?) AND id >= ? AND id < ? LIMIT 1",
+            (STATUS['DONE'], STATUS['FAILED'], STATUS['SKIPPED'], idx_start, idx_end),
         ).fetchone()
 
         prev = cursor.execute(
@@ -246,7 +246,7 @@ def _project_is_complete(cfg, command):
     try:
         cursor = conn.cursor()
 
-        # Is finished if there are no rows outside DONE/FAILED in the slice
+        # Is finished if there are no rows outside DONE/FAILED/SKIPPED in the slice
         portion = float(stage_cfg.get('portion', 1.0))
         portion_start = float(stage_cfg.get('portion_start', 0.0))
         cursor.execute(f"SELECT COALESCE(MAX(id), 0) FROM {table}")
@@ -254,8 +254,8 @@ def _project_is_complete(cfg, command):
 
         idx_start, idx_end = compute_id_range(portion, portion_start, total)
 
-        where = ["status NOT IN (?, ?)", "id >= ? AND id < ?"]
-        params = [STATUS['DONE'], STATUS['FAILED'], idx_start, idx_end]
+        where = ["status NOT IN (?, ?, ?)", "id >= ? AND id < ?"]
+        params = [STATUS['DONE'], STATUS['FAILED'], STATUS['SKIPPED'], idx_start, idx_end]
 
         row = cursor.execute(
             f"SELECT 1 FROM {table} WHERE {' AND '.join(where)} LIMIT 1",
@@ -468,7 +468,7 @@ def _coupling_result_info(output_dir, couple_table, row, location, calibrator):
         from massivora.analyzer import ComplexAnalyzer
         analyzer = ComplexAnalyzer(score, saved_columns=record['saved_columns'],
                                    chainA_length=record['lengthes'][0], EC_threshold=0)
-        calibrated = calibrator.Calibrate(analyzer, float(n_eff))
+        calibrated = calibrator.Calibrate(analyzer, float(n_eff), n_sequences=number)
     except Exception as e:
         logging.warning(f"massiveilance on {WORKER_NAME}: cannot calibrate '{row['name']}' "
                         f"from its score record: {e}")
@@ -601,7 +601,13 @@ def fix_zombie_tasks(cfg, command):
                 new_status = STATUS['DONE']
                 # Backfill any metric the executor never got to write (its
                 # completion update was lost), leaving present values untouched.
+                # A calibrator key that is not a selected column is ignored
+                # rather than raising IndexError and aborting the recovery.
+                selected = set(r.keys())
                 for col, val in result.items():
+                    if col not in selected:
+                        logging.debug(f"zombie recovery: ignoring {col!r}, not a task column")
+                        continue
                     if val is not None and r[col] is None:
                         set_clauses.append(f"{col} = ?")
                         values.append(val)
