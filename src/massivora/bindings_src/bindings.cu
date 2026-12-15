@@ -1,5 +1,6 @@
 #include <cuda_fp16.h>
 #include <cublas_v2.h>
+#include <algorithm>
 #include <map>
 #include <memory>
 #include <string>
@@ -7,8 +8,27 @@
 #include <cmath>
 #include <functional>
 #include <nvtx3/nvToolsExt.h>
+#include <flash_lbfgs/solver.hpp>
 #include "optimizers.cuh"
 #include "cuda_kernels.cuh"
+
+
+extern "C" void cudaBuildMsaOneHot(
+    const signed char* MSA,           /* (B, N)       int8 device ptr */
+    __half*            MSA_pad,       /* (B, N*q_pad) fp16 device ptr */
+    int B, int N, int q_pad,
+    cudaStream_t stream)
+{
+    const long long total = (long long)B * N * q_pad;
+    if (total <= 0) return;
+
+    const int threads = 256;
+    const long long want       = (total + threads - 1) / threads;
+    const long long max_blocks = 65535LL * 16;   /* grid-stride covers the rest */
+    const int blocks = (int)(want < max_blocks ? want : max_blocks);
+
+    msa_one_hot<<<blocks, threads, 0, stream>>>(MSA, MSA_pad, total, q_pad);
+}
 
 
 extern "C" void cudaFillPllGradients(
@@ -126,6 +146,18 @@ extern "C" void cudaFillPllGradients(
     );
 
     /* ==================================================================
+     * Self-coupling exclusion. Site r must not couple to itself, so block r
+     * of J_r has to stay zero. Holding its gradient at zero keeps it at the
+     * zero it was initialised to, for every iteration.
+     *
+     * This replaces the previous scheme, which zeroed column r of a private
+     * per-site copy of the one-hot MSA -- a 549 MiB allocation and copy per
+     * site at the configured working point. Same exclusion, 2.3 KiB memset.
+     * ================================================================*/
+    cudaMemsetAsync(grad_Jr_pad + (size_t)r * q_pad * q_pad, 0,
+                    (size_t)q_pad * q_pad * sizeof(float), stream);
+
+    /* ==================================================================
      * sum_squares kernel
      * ================================================================*/
     sum_squares<<<sumsquare_blocks, 256, 0, stream>>>(
@@ -161,31 +193,26 @@ std::pair<int, float> cudaOptimizeSite(
     /* optimizer: 0 = RMSprop, 1 = NAdam, 2 (default) = unconstrained L-BFGS */
     const int optimizer_type  = static_cast<int>(hyper("optimizer", 2.0f));
     const int n_params        = q_pad + N * q_pad * q_pad;
-    const size_t msa_flat_bytes = (size_t)B * N * q_pad * sizeof(__half);
+    const int param_blks      = (n_params + 255) / 256;
+    const bool first_order    = (optimizer_type == 0 || optimizer_type == 1);
 
     /* ---- Allocate shared scratch buffers asynchronously (stream-ordered) ---- */
-    __half* MSA_pad_flat;     /* (B, N*q_pad) fp16 – internal copy with col r zeroed */
+    /* The one-hot MSA is read-only and identical for every site, so it is used
+     * in place. Site r is excluded via its gradient block, not via a private
+     * copy -- see cudaFillPllGradients. The L-BFGS path writes the gradient
+     * into the solver's own buffers, so grad_pad is only needed by the
+     * first-order optimizers. */
+    const __half* MSA_pad_flat = MSA_pad;
     float*  pll_out;
-    float*  grad_pad;
+    float*  grad_pad = nullptr;
     __half* vgrad_pad;
     float*  energies_fp32;
 
-    cudaMallocAsync(&MSA_pad_flat,  msa_flat_bytes,                           stream);
     cudaMallocAsync(&pll_out,       4 * sizeof(float),                        stream);
-    cudaMallocAsync(&grad_pad,      (size_t)n_params * sizeof(float),         stream);
+    if (first_order)
+        cudaMallocAsync(&grad_pad,  (size_t)n_params * sizeof(float),         stream);
     cudaMallocAsync(&vgrad_pad,     (size_t)B * q_pad * sizeof(__half),       stream);
     cudaMallocAsync(&energies_fp32, (size_t)B * q_pad * sizeof(float),        stream);
-    /* Copy full MSA_pad into MSA_pad_flat, then zero column r.
-     * fp16(0.0) == 0x0000, so cudaMemset2DAsync works correctly. */
-    cudaMemcpyAsync(MSA_pad_flat, MSA_pad, msa_flat_bytes, cudaMemcpyDeviceToDevice, stream);
-    cudaMemset2DAsync(
-        MSA_pad_flat + (size_t)r * q_pad,      /* ptr to col-r block in row 0 */
-        (size_t)N * q_pad * sizeof(__half),    /* pitch (bytes per row)        */
-        0,                                     /* value                        */
-        (size_t)q_pad * sizeof(__half),        /* width (bytes to zero per row)*/
-        (size_t)B,                             /* height (number of rows)      */
-        stream
-    );
     cudaMemsetAsync(pll_out, 0, 4 * sizeof(float), stream);
 
     /* ---- Pinned host buffer for fast convergence check (avoids page-fault stall) ---- */
@@ -204,7 +231,22 @@ std::pair<int, float> cudaOptimizeSite(
     float pll_current = 0.0f;
     int   iter        = 0;
 
-    if (optimizer_type == 0 || optimizer_type == 1) {
+    /* Everything above is released on every way out, the exceptions
+     * flash_lbfgs throws on a CUDA failure included. */
+    struct Release {
+        float* pll_out; float* grad_pad; __half* vgrad_pad; float* energies_fp32;
+        float* pll_host; cublasHandle_t handle; bool own_handle; cudaStream_t stream;
+        ~Release() {
+            if (own_handle) cublasDestroy(handle);
+            cudaFreeHost(pll_host);
+            cudaFreeAsync(pll_out,       stream);
+            if (grad_pad) cudaFreeAsync(grad_pad, stream);
+            cudaFreeAsync(vgrad_pad,     stream);
+            cudaFreeAsync(energies_fp32, stream);
+        }
+    } release{pll_out, grad_pad, vgrad_pad, energies_fp32, pll_host, handle, own_handle, stream};
+
+    if (first_order) {
         /* ============================================================
          * First-order optimizer path (RMSprop / NAdam), kept alongside
          * the L-BFGS path for easy comparison. Each step does one
@@ -254,39 +296,60 @@ std::pair<int, float> cudaOptimizeSite(
         opt.reset();
     } else {
         /* ============================================================
-         * Unconstrained L-BFGS (default). Owns its own iteration loop;
-         * runs entirely on the caller's stream.
+         * Unconstrained L-BFGS (default): flash_lbfgs::Solver, entirely
+         * on the caller's stream. The solver iterates in fp32; every
+         * evaluation rounds the point to the fp16 x_pad the GEMMs consume.
          * ============================================================*/
-        LBFGS_Unconstrained lbfgs(
-            x_pad, MSA_pad_flat, MSA, W,
-            pll_out, grad_pad, vgrad_pad, energies_fp32,
-            handle,
-            n_params, B, N, q, q_pad, r,
-            lambdaH, lambdaJ,
-            static_cast<int>(hyper("m_corr",   8.0f)),
-            /* eps_g = gtol on ‖∇f‖∞. Default 1e-3 is calibrated on the
-             * RL4/RL31 benchmark. Override per call via hyperparams["eps_g"].
-             * eps_f/eps_x are fixed tight safety nets 
-             * (relative f-stall / line-search step floor). */
-            hyper("eps_f", 1e-9f),
-            hyper("eps_g", 1e-3f),
-            hyper("eps_x", 1e-9f),
-            maxeval, stream);
+        flash_lbfgs::Options opt;
+        opt.history        = std::max(1, static_cast<int>(hyper("m_corr", 8.0f)));
+        /* gtol on ‖∇f‖∞. The default 1e-3 is calibrated on the RL4/RL31
+         * benchmark; override per call via hyperparams["eps_g"]. eps_f and
+         * eps_x are tight safety nets (relative f-stall / line-search step
+         * floor). */
+        opt.ftol           = hyper("eps_f", 1e-9f);
+        opt.gtol           = hyper("eps_g", 1e-3f);
+        opt.min_step       = hyper("eps_x", 1e-9f);
+        opt.max_iterations = maxeval;
 
-        auto result = lbfgs.optimize();
-        iter        += result.first;
-        pll_current  = result.second;
+        float* x_fp32 = nullptr;
+        cudaMallocAsync(&x_fp32, (size_t)n_params * sizeof(float), stream);
+        struct FreeX {
+            float* p; cudaStream_t s;
+            ~FreeX() { cudaFreeAsync(p, s); }
+        } free_x{x_fp32, stream};
+        /* the caller's initial guess, fp16 -> fp32 */
+        half2float_copy<<<param_blks, 256, 0, stream>>>(x_pad, x_fp32, n_params);
+
+        /* f and ∇f of site r's pseudo-likelihood at x -- what the former
+         * LBFGS_Unconstrained::evaluate did -- with f brought back to the
+         * host. cudaFillPllGradients needs host-pointer cuBLAS scalars (and
+         * binds the handle to the stream itself); the solver sets its own
+         * mode again after each call. */
+        auto pll = [&](const float* x, float* g, cudaStream_t s) -> float {
+            float2half_copy<<<param_blks, 256, 0, s>>>(x, x_pad, n_params);
+            broadcast_hr_to_energies<<<(B * q_pad + 255) / 256, 256, 0, s>>>(
+                x_pad, energies_fp32, q_pad, B * q_pad);
+            cublasSetPointerMode(handle, CUBLAS_POINTER_MODE_HOST);
+            cudaFillPllGradients(
+                MSA_pad_flat, x_pad, MSA, W,
+                r, B, N, q, q_pad, lambdaH, lambdaJ,
+                pll_out, g, vgrad_pad, energies_fp32,
+                handle, s);
+            cudaMemcpyAsync(pll_host, pll_out + 1, sizeof(float),
+                            cudaMemcpyDeviceToHost, s);
+            cudaStreamSynchronize(s);
+            return *pll_host;
+        };
+
+        flash_lbfgs::Solver solver(n_params, opt, stream, handle);
+        const flash_lbfgs::Result res = solver.minimize(pll, x_fp32);
+
+        /* the final fp32 solution back into the caller's fp16 buffer */
+        float2half_copy<<<param_blks, 256, 0, stream>>>(x_fp32, x_pad, n_params);
+        iter        += res.iterations;
+        pll_current  = res.f;
     }
 
-    if (own_handle) cublasDestroy(handle);
-    cudaFreeHost(pll_host);
-
-    /* ---- Free shared scratch buffers (stream-ordered) ---- */
-    cudaFreeAsync(MSA_pad_flat,  stream);
-    cudaFreeAsync(pll_out,       stream);
-    cudaFreeAsync(grad_pad,      stream);
-    cudaFreeAsync(vgrad_pad,     stream);
-    cudaFreeAsync(energies_fp32, stream);
-
+    /* the scratch buffers, the pinned scalar and an own handle go with `release` */
     return {iter, pll_current};
 }

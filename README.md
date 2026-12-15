@@ -4,7 +4,8 @@ A superfast pipeline for proteome-wide evolutionary coupling screens — a scala
 framework for massive sequence co-evolution analysis.
 
 Massivora ships a native (C++/optional CUDA) core built on **NLopt** and **Eigen**,
-exposed to Python via pybind11. GPU acceleration (via **CuPy**) is **optional**.
+exposed to Python via pybind11. GPU acceleration (via **CuPy**) is **optional**; its
+L-BFGS optimiser is the **[flash-lbfgs](https://github.com/okohlbacher/flash-lbfgs)** library.
 
 ---
 
@@ -41,9 +42,21 @@ The CUDA backend is enabled **automatically** when a CUDA compiler (`nvcc`) is
 on `PATH` — no extra flag needed. Force it on/off with
 `-C cmake.define.ENABLE_CUDA=ON` / `=OFF`.
 
+The CUDA backend needs [flash-lbfgs](https://github.com/okohlbacher/flash-lbfgs).
+The build uses an installed copy if CMake finds one (for example one installed
+into the conda environment with `cmake --install`), and otherwise downloads and
+builds it as part of massivora, which needs `git` and network access. To build
+against a local checkout instead, add
+`-C cmake.define.FETCHCONTENT_SOURCE_DIR_FLASH_LBFGS=/path/to/flash-lbfgs`.
+
 ### 2. pip
 
-Dependencies: `eigen`, `nlopt`. If they are not installed, pip will try to install them. If you wish to use the analysis module of massivora, you also need to install `openstructure` manually.
+Dependencies: `eigen`, `nlopt`, an **ILP64 BLAS/LAPACK**, and for the CUDA backend
+`flash-lbfgs`. Eigen, NLopt and flash-lbfgs are fetched and built automatically if they
+are missing; the BLAS is **not**, so
+install `openblas-ilp64` first — the build stops with instructions if it cannot find one.
+
+If you wish to use the analysis module of massivora, you also need to install `openstructure` manually.
 
 - CPU only:
 
@@ -81,6 +94,37 @@ docker run --rm --gpus all massivora:gpu massivora --help
 docker build -f Dockerfile.cpu -t massivora:cpu .
 docker run --rm massivora:cpu massivora --help
 ```
+
+## Verifying the installation
+
+Almost all of the GaussDCA runtime is the covariance inverse, and it is the only
+part that scales with `couple.gauss_threads`. That inverse goes through LAPACK
+(`?potrf`/`?potri`), so it is worth confirming the build found one:
+
+```bash
+python -c "import massivora, os, subprocess; \
+  subprocess.run([os.path.join(os.path.dirname(massivora.__file__), 'bin', 'gauss_infer'), '--info'])"
+```
+
+```
+cov_bytes=4
+blas_int_bytes=8
+ilp64=1
+```
+
+* **`ilp64=1`** is what you want, and it is the only value a successful build
+  can produce — the configure step runs the check described below and fails
+  outright otherwise. Seeing it here confirms the installed binary is the one
+  that build produced.
+* **`cov_bytes=4`** is the covariance scalar — the default single-precision
+  factorisation. `8` means the build used
+  `-C cmake.define.MASSIVORA_DOUBLE_PRECISION=ON`, which doubles the memory each
+  pair needs (measured at N=2320: 4.43 GiB against 8.53 GiB) for accuracy well
+  below what the stored float16 scores resolve.
+
+  Note this is the *floating-point* scalar and is independent of `ilp64`, which
+  is the *integer* width of LAPACK's arguments. ILP64 is what lifts the
+  2317-column cap, and it does so at either precision.
 
 ## System configuration
 

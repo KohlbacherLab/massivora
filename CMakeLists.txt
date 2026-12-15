@@ -1,4 +1,6 @@
-cmake_minimum_required(VERSION 3.18)
+# 3.22 is the floor for FindBLAS's BLA_SIZEOF_INTEGER, which the ILP64
+# search in cmake/GaussBLAS.cmake relies on.
+cmake_minimum_required(VERSION 3.22)
 
 # GPU support is optional and auto-detected. ENABLE_CUDA accepts:
 #   AUTO (default) - build the CUDA backend iff a CUDA compiler is found
@@ -28,12 +30,12 @@ endif()
 # Configure CUDA language + toolkit when enabled.
 if(ENABLE_CUDA)
     # Default target GPU architectures (override with
-    #   -C cmake.define.CMAKE_CUDA_ARCHITECTURES="80;90"  via pip).
+    #   -C cmake.define.CMAKE_CUDA_ARCHITECTURES="80;90"  via pip)
     if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
         set(CMAKE_CUDA_ARCHITECTURES "80;86;90")
     endif()
     enable_language(CUDA)
-    find_package(CUDAToolkit REQUIRED COMPONENTS cublas)
+    find_package(CUDAToolkit REQUIRED COMPONENTS cublas cusolver)
     include_directories(${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
     if(TARGET CUDA::cublas)
       set(MASSIVORA_CUBLAS_TARGET CUDA::cublas)
@@ -48,6 +50,47 @@ if(ENABLE_CUDA)
         list(APPEND MASSIVORA_CUDA_LIB_DIRS ${CUDAToolkit_LIBRARY_DIRS})
       endif()
     endif()
+    if(TARGET CUDA::cusolver)
+      set(MASSIVORA_CUSOLVER_TARGET CUDA::cusolver)
+    elseif(TARGET CUDAToolkit::cusolver)
+      set(MASSIVORA_CUSOLVER_TARGET CUDAToolkit::cusolver)
+    else()
+      set(MASSIVORA_CUSOLVER_TARGET cusolver)
+    endif()
+endif()
+
+# --- flash-lbfgs: the GPU L-BFGS behind both plmDCA GPU paths ---
+# Prefer an installed copy (find_package; e.g. `cmake --install` into the conda
+# env), else fetch and build it as part of this project (static, PIC; nothing of
+# it is installed into the wheel). To build against a local checkout instead:
+#   -DFETCHCONTENT_SOURCE_DIR_FLASH_LBFGS=/path/to/flash-lbfgs
+if(ENABLE_CUDA)
+  option(MASSIVORA_FETCH_FLASH_LBFGS
+    "Fetch flash-lbfgs from git if no installed copy is found" ON)
+  set(FLASH_LBFGS_GIT_REPOSITORY "https://github.com/okohlbacher/flash-lbfgs.git"
+      CACHE STRING "Git URL for flash-lbfgs (used only when fetching)")
+  set(FLASH_LBFGS_GIT_TAG "v0.1.1"
+      CACHE STRING "flash-lbfgs git tag/commit to fetch when not found")
+
+  find_package(flash_lbfgs 0.1.1 CONFIG QUIET HINTS "$ENV{CONDA_PREFIX}")
+  if(TARGET flash_lbfgs::flash_lbfgs)
+    message(STATUS "massivora: using installed flash-lbfgs ${flash_lbfgs_VERSION} (${flash_lbfgs_DIR})")
+  elseif(MASSIVORA_FETCH_FLASH_LBFGS)
+    include(FetchContent)
+    FetchContent_Declare(flash_lbfgs
+      GIT_REPOSITORY "${FLASH_LBFGS_GIT_REPOSITORY}"
+      GIT_TAG "${FLASH_LBFGS_GIT_TAG}"
+      GIT_SHALLOW TRUE)
+    # As a subproject flash-lbfgs builds neither its tests nor its examples
+    # and generates no install rules.
+    FetchContent_MakeAvailable(flash_lbfgs)
+    message(STATUS "massivora: building flash-lbfgs from ${flash_lbfgs_SOURCE_DIR}")
+  else()
+    message(FATAL_ERROR
+      "flash-lbfgs not found. Install it (cmake --install into a prefix on "
+      "CMAKE_PREFIX_PATH), point -DFETCHCONTENT_SOURCE_DIR_FLASH_LBFGS at a "
+      "checkout, or allow fetching with -DMASSIVORA_FETCH_FLASH_LBFGS=ON.")
+  endif()
 endif()
 
 # --- Python + pybind11 ---
@@ -57,6 +100,11 @@ find_package(Python COMPONENTS Interpreter Development.Module REQUIRED)
 # pybind11 is supplied as a build dependency (see pyproject build-system),
 # so its CMake config is on CMAKE_PREFIX_PATH.
 find_package(pybind11 CONFIG REQUIRED)
+
+# --- Threads ---
+# The GaussDCA core (gauss_dca.hpp) uses std::thread, so the standalone
+# gauss_infer executable needs a threading library linked.
+find_package(Threads REQUIRED)
 
 # --- Eigen ---
 # Eigen is header-only. Prefer its CMake config package, then pkg-config, then a
@@ -219,58 +267,152 @@ set(BINDINGS_SRC "${MASSIVORA_SRC}/bindings_src")
 set(MASSIVORA_BINDINGS_INSTALL_DIR "massivora/cpp_bindings")
 set(MASSIVORA_BIN_INSTALL_DIR "massivora/bin")
 
-# --- pybind11 extension module ---
-if(ENABLE_CUDA)
-    pybind11_add_module(cpp_bindings ${BINDINGS_SRC}/bindings.cpp)
-    target_compile_definitions(cpp_bindings PRIVATE ENABLE_CUDA)
-    target_include_directories(cpp_bindings PRIVATE
-        ${BINDINGS_SRC}
-        ${CUDAToolkit_INCLUDE_DIRS}
-    )
-    if(MASSIVORA_CUDA_LIB_DIRS)
-      target_link_directories(cpp_bindings PRIVATE ${MASSIVORA_CUDA_LIB_DIRS})
-    endif()
-    target_link_libraries(cpp_bindings PRIVATE cuda_bindings ${MASSIVORA_CUBLAS_TARGET})
+# --- Performance tuning: target ISA, precision, and a threaded LAPACK -------
+# gauss_infer/cpp_bindings spend nearly all of their time in dense linear
+# algebra. Three build-time choices dominate speed and memory:
+#
+#   MASSIVORA_DOUBLE_PRECISION  factorise in float64 instead of the float32
+#                               default, doubling the memory a pair costs.
+#   MASSIVORA_ARCH              the ISA the compiler may emit. A plain -O3 build
+#                               targets baseline x86-64 (SSE2, no FMA), which
+#                               costs ~3.5x on the Cholesky/inverse. "native"
+#                               tunes for the build machine; use e.g.
+#                               x86-64-v3 for a redistributable build, or OFF.
+include(CheckCXXCompilerFlag)
+
+set(MASSIVORA_ARCH "native" CACHE STRING
+    "ISA to target for -march (native, x86-64-v3, ...); OFF for the compiler default")
+
+set(MASSIVORA_ARCH_FLAGS "")
+if(NOT MASSIVORA_ARCH STREQUAL "OFF")
+  check_cxx_compiler_flag("-march=${MASSIVORA_ARCH}" MASSIVORA_HAS_ARCH_FLAG)
+  if(MASSIVORA_HAS_ARCH_FLAG)
+    set(MASSIVORA_ARCH_FLAGS "-march=${MASSIVORA_ARCH}")
+    message(STATUS "massivora: building with -march=${MASSIVORA_ARCH}")
+  else()
+    message(WARNING "massivora: compiler rejected -march=${MASSIVORA_ARCH}; "
+                    "using the default ISA (expect gauss_infer to be ~3.5x slower)")
+  endif()
+endif()
+
+option(MASSIVORA_DOUBLE_PRECISION
+       "Factorise the GaussDCA covariance in float64 instead of float32" OFF)
+set(MASSIVORA_PRECISION_DEFS "")
+if(MASSIVORA_DOUBLE_PRECISION)
+  set(MASSIVORA_PRECISION_DEFS GAUSSDCA_DOUBLE_PRECISION)
+  message(STATUS "massivora: GaussDCA covariance in float64 (2x the memory of the default)")
 else()
-    pybind11_add_module(cpp_bindings ${BINDINGS_SRC}/bindings.cpp)
+  message(STATUS "massivora: GaussDCA covariance in float32 (default)")
+endif()
+
+# An ILP64 BLAS is mandatory -- it is the only inverse path there is -- so this
+# is not a build-time choice. See cmake/GaussBLAS.cmake.
+list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
+include(GaussBLAS)
+
+# Everything a target needs in order to be part of a CUDA-enabled build
+function(massivora_cuda tgt)
+  if(NOT ENABLE_CUDA)
+    return()
+  endif()
+  target_compile_definitions(${tgt} PRIVATE ENABLE_CUDA)
+  target_include_directories(${tgt} PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
+  if(MASSIVORA_CUDA_LIB_DIRS)
+    target_link_directories(${tgt} PRIVATE ${MASSIVORA_CUDA_LIB_DIRS})
+  endif()
+  target_link_libraries(${tgt} PRIVATE CUDA::cudart)
+  target_compile_options(${tgt} PRIVATE
+      $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>
+      $<$<COMPILE_LANGUAGE:CUDA>:-Wno-deprecated-gpu-targets>
+      $<$<COMPILE_LANGUAGE:CUDA>:-diag-suppress=20012>
+      $<$<COMPILE_LANGUAGE:CUDA>:-diag-suppress=20013>
+      $<$<COMPILE_LANGUAGE:CUDA>:-diag-suppress=20015>)
+  # Let a freshly built binary find the toolkit it was linked against without
+  # LD_LIBRARY_PATH. Build tree only; the installed copy uses the system's
+  # usual CUDA discovery, like the rest of the package.
+  if(CUDAToolkit_LIBRARY_DIR)
+    set_property(TARGET ${tgt} APPEND PROPERTY BUILD_RPATH "${CUDAToolkit_LIBRARY_DIR}")
+  endif()
+endfunction()
+
+# Apply the tuning above to a target.
+function(massivora_tune tgt)
+  if(MASSIVORA_ARCH_FLAGS)
+    # Host-ISA flags have to reach the host compiler through -Xcompiler on a
+    # CUDA source, so they are applied per language rather than verbatim.
+    foreach(_flag IN LISTS MASSIVORA_ARCH_FLAGS)
+      target_compile_options(${tgt} PRIVATE
+        "$<$<COMPILE_LANGUAGE:CXX>:${_flag}>"
+        "$<$<COMPILE_LANGUAGE:CUDA>:SHELL:-Xcompiler ${_flag}>")
+    endforeach()
+  endif()
+  if(MASSIVORA_PRECISION_DEFS)
+    target_compile_definitions(${tgt} PRIVATE ${MASSIVORA_PRECISION_DEFS})
+  endif()
+  # gauss::blas carries the ILP64 library plus GAUSS_BLAS_ILP64 and the
+  # symbol-suffix macro the headers paste onto every LAPACK call. GaussBLAS.cmake
+  # either defines it or fails the configure, so it is always present here.
+  target_link_libraries(${tgt} PRIVATE gauss::blas)
+endfunction()
+
+# --- pybind11 extension module ---
+pybind11_add_module(cpp_bindings ${BINDINGS_SRC}/bindings.cpp)
+target_include_directories(cpp_bindings PRIVATE ${BINDINGS_SRC})
+massivora_cuda(cpp_bindings)
+if(ENABLE_CUDA)
+    target_link_libraries(cpp_bindings PRIVATE cuda_bindings ${MASSIVORA_CUBLAS_TARGET})
 endif()
 
 # --- Standalone executable plm_opt_site ---
 add_executable(plm_opt_site ${BINDINGS_SRC}/plm_opt_site.cpp)
 target_link_libraries(plm_opt_site PRIVATE Eigen3::Eigen NLopt::nlopt)
+massivora_tune(plm_opt_site)
+
+# --- Standalone executable gauss_infer (GaussDCA couplings over shared memory) ---
+add_executable(gauss_infer ${BINDINGS_SRC}/gauss_infer.cpp)
+target_include_directories(gauss_infer PRIVATE ${BINDINGS_SRC})
+target_link_libraries(gauss_infer PRIVATE Eigen3::Eigen Threads::Threads)
+massivora_tune(gauss_infer)
+
+# --- GaussDCA CUDA core as an importable module -----------------------------
+if(ENABLE_CUDA)
+    pybind11_add_module(gauss_cuda ${BINDINGS_SRC}/gauss_cuda_py.cu)
+    target_include_directories(gauss_cuda PRIVATE ${BINDINGS_SRC})
+    massivora_cuda(gauss_cuda)
+    target_link_libraries(gauss_cuda PRIVATE
+        ${MASSIVORA_CUBLAS_TARGET} ${MASSIVORA_CUSOLVER_TARGET})
+    set_property(TARGET gauss_cuda PROPERTY POSITION_INDEPENDENT_CODE ON)
+endif()
+
+# --- Batched plmDCA CUDA core as an importable module -----------------------
+if(ENABLE_CUDA)
+    pybind11_add_module(plm_cuda ${BINDINGS_SRC}/plm_cuda_py.cu)
+    target_include_directories(plm_cuda PRIVATE ${BINDINGS_SRC})
+    massivora_cuda(plm_cuda)
+    target_link_libraries(plm_cuda PRIVATE ${MASSIVORA_CUBLAS_TARGET} flash_lbfgs::flash_lbfgs)
+    set_property(TARGET plm_cuda PROPERTY POSITION_INDEPENDENT_CODE ON)
+endif()
 
 # --- CUDA backend library (only if CUDA is enabled) ---
 if(ENABLE_CUDA)
-    add_library(cuda_bindings SHARED ${BINDINGS_SRC}/bindings.cu)
-    target_include_directories(cuda_bindings PRIVATE
-        ${BINDINGS_SRC}
-        ${CUDAToolkit_INCLUDE_DIRS}
-    )
-    if(MASSIVORA_CUDA_LIB_DIRS)
-      target_link_directories(cuda_bindings PRIVATE ${MASSIVORA_CUDA_LIB_DIRS})
-    endif()
-    target_link_libraries(cuda_bindings PRIVATE ${MASSIVORA_CUBLAS_TARGET})
-    # RDC (for cooperative-groups grid.sync in the L-BFGS two-loop)
+    add_library(cuda_bindings SHARED ${BINDINGS_SRC}/bindings.cu ${BINDINGS_SRC}/plm_batched.cu)
+    target_include_directories(cuda_bindings PRIVATE ${BINDINGS_SRC})
+    massivora_cuda(cuda_bindings)
+    target_link_libraries(cuda_bindings PRIVATE ${MASSIVORA_CUBLAS_TARGET} flash_lbfgs::flash_lbfgs)
+    # Relocatable device code: the L-BFGS two-loop's grid.sync needed it before
+    # the optimiser moved to flash-lbfgs; kept so these kernels compile as before.
     set_property(TARGET cuda_bindings PROPERTY CUDA_SEPARABLE_COMPILATION ON)
     set_property(TARGET cuda_bindings PROPERTY CUDA_RESOLVE_DEVICE_SYMBOLS ON)
 
     # Build the standalone plm_opt_site executable against the CUDA backend.
-    target_compile_definitions(plm_opt_site PRIVATE ENABLE_CUDA)
-    target_include_directories(plm_opt_site PRIVATE
-        ${BINDINGS_SRC}
-        ${CUDAToolkit_INCLUDE_DIRS}
-    )
-    if(MASSIVORA_CUDA_LIB_DIRS)
-      target_link_directories(plm_opt_site PRIVATE ${MASSIVORA_CUDA_LIB_DIRS})
-    endif()
-    target_link_libraries(plm_opt_site PRIVATE
-        cuda_bindings
-        ${MASSIVORA_CUBLAS_TARGET}
-        CUDA::cudart)
+    target_include_directories(plm_opt_site PRIVATE ${BINDINGS_SRC})
+    massivora_cuda(plm_opt_site)
+    target_link_libraries(plm_opt_site PRIVATE cuda_bindings ${MASSIVORA_CUBLAS_TARGET})
 endif()
 
 # --- Link Eigen + NLopt into the bindings module ---
 target_link_libraries(cpp_bindings PRIVATE Eigen3::Eigen NLopt::nlopt)
+massivora_tune(cpp_bindings)
 
 # If NLopt is built from source, make its consumers wait for that build.
 if(TARGET nlopt_ext)
@@ -281,6 +423,8 @@ endif()
 # When CUDA libs live next to the module, make them discoverable at runtime.
 if(ENABLE_CUDA AND NOT APPLE)
   set_target_properties(cpp_bindings PROPERTIES INSTALL_RPATH "$ORIGIN")
+  set_target_properties(gauss_cuda PROPERTIES INSTALL_RPATH "$ORIGIN")
+  set_target_properties(plm_cuda PROPERTIES INSTALL_RPATH "$ORIGIN")
   set_target_properties(plm_opt_site PROPERTIES INSTALL_RPATH "$ORIGIN/../cpp_bindings")
 endif()
 
@@ -292,6 +436,9 @@ install(TARGETS cpp_bindings
 install(TARGETS plm_opt_site
     RUNTIME DESTINATION ${MASSIVORA_BIN_INSTALL_DIR})
 
+install(TARGETS gauss_infer
+    RUNTIME DESTINATION ${MASSIVORA_BIN_INSTALL_DIR})
+
 # Python package shim + the runtime CUDA kernel source used by CuPy at runtime.
 install(FILES
     ${BINDINGS_SRC}/__init__.py
@@ -300,5 +447,9 @@ install(FILES
 
 if(ENABLE_CUDA)
     install(TARGETS cuda_bindings
+        LIBRARY DESTINATION ${MASSIVORA_BINDINGS_INSTALL_DIR})
+    install(TARGETS gauss_cuda
+        LIBRARY DESTINATION ${MASSIVORA_BINDINGS_INSTALL_DIR})
+    install(TARGETS plm_cuda
         LIBRARY DESTINATION ${MASSIVORA_BINDINGS_INSTALL_DIR})
 endif()

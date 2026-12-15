@@ -1,22 +1,30 @@
 import logging
-import zarr
-import os
-import pickle
 
-import pandas as pd
-import numpy as np
 import matplotlib.pyplot as plt
-from scipy.stats import spearmanr, ecdf
+import numpy as np
+import pandas as pd
+import zarr
 from ost import io
 from ost.geom import MinDistance, Vec3List
+from scipy.stats import ecdf, spearmanr
+
+from massivora.utils import bitmask_to_saved_columns
+
+
+class DegenerateCouplingsError(RuntimeError):
+    """The coupling matrix cannot be normalised: its minimum absolute score is
+    0, which happens when the alignment is degenerate (one or two distinct
+    sequences, B <= 3 on the screen) and the inter-protein block is all zero.
+    A RuntimeError, so callers that caught the old error still do."""
 
 logger = logging.getLogger(__name__)
 
 class BaseAnalyzer(object):
-    def __init__(self, EC_threshold=0.7, distance_cutoff=8, min_seq_length=1):
+    def __init__(self, EC_threshold=0.7, group_name="couplings", distance_cutoff=8, min_seq_length=1):
         self.distance_cutoff = distance_cutoff
         self.EC_threshold = EC_threshold
         self.min_seq_length = min_seq_length
+        self.group_name = group_name
 
     @staticmethod
     def _to_one_based_labels(labels):
@@ -100,7 +108,8 @@ class BaseAnalyzer(object):
         positions = np.sort(
             pd.unique(pd.concat([long_df["res1"], long_df["res2"]], ignore_index=True))
         )
-        df = pd.DataFrame(0, index=positions, columns=positions, dtype=float)
+
+        df = pd.DataFrame(np.nan, index=positions, columns=positions, dtype=float)
         row_idx = np.searchsorted(positions, long_df["res1"].to_numpy())
         col_idx = np.searchsorted(positions, long_df["res2"].to_numpy())
         df_values = df.to_numpy(copy=False)
@@ -112,14 +121,14 @@ class BaseAnalyzer(object):
         data = pd.DataFrame(arr)
         return self._ensure_one_based_df(data)
 
-    def ParseZarrOutput(self, ECfile):
+    def ParseZarrOutput(self, ECfile, group_name="couplings"):
         try:
             grp = zarr.open_group(ECfile, mode='r')
         except Exception as e:
             logger.error(f"Error opening Zarr file {ECfile}: {e}")
             return pd.DataFrame(), None
         saved_columns = grp["align"].attrs.get('saved_columns', None)
-        arr = grp["couplings"][:]
+        arr = grp[group_name][:]
         data = pd.DataFrame(arr)
         data = self._ensure_one_based_df(data)
         return data, saved_columns
@@ -137,7 +146,7 @@ class BaseAnalyzer(object):
     def TruePositiveRatio(self, baseline_cp, new_cp):
         return new_cp / baseline_cp
 
-    def TruePositiveRate(self, nTP, nCouplings):
+    def Precision(self, nTP, nCouplings):
         if not nCouplings:
             return 0
         return nTP / nCouplings
@@ -163,8 +172,8 @@ class BaseAnalyzer(object):
         return res
 
 class MonomerAnalyzer(BaseAnalyzer):
-    def __init__(self, structure_file=None, chain_name=None, ECfile_baseline=None, EC_threshold=0.7, distance_cutoff=8, min_seq_length=1):
-        super().__init__(EC_threshold, distance_cutoff, min_seq_length)
+    def __init__(self, ECfile_baseline=None, group_name="couplings", structure_file=None, chain_name=None, EC_threshold=0.7, distance_cutoff=8, min_seq_length=1):
+        super().__init__(EC_threshold, group_name, distance_cutoff, min_seq_length)
         self.nTP = None
         self.positive_couplings = None
         if structure_file is not None:
@@ -189,33 +198,19 @@ class MonomerAnalyzer(BaseAnalyzer):
         elif isinstance(ECfile_baseline, np.ndarray):
             self.raw_couplings = pd.DataFrame(ECfile_baseline)
         else:
-            self.raw_couplings, _ = self.ParseZarrOutput(ECfile_baseline)
-        self.positive_couplings = self.AnalyzeCouplings()
-        if not self.positive_couplings: 
-            self.positive_couplings = {}
-            print(f'No couplings found under the threshold {self.EC_threshold}')
-
-    def AnalyzeCouplings(self):
-        positives = {}
-        for pair, score in self.raw_couplings.items():
-            pos1, pos2 = pair
-            if score >= self.EC_threshold:
-                if abs(pos1 - pos2) >= self.min_seq_length:
-                    positives[(pos1, pos2)] = score
-        if not positives: return None
-        return positives
+            self.raw_couplings, _ = self.ParseZarrOutput(ECfile_baseline, self.group_name)
 
     def TruePositiveCount(self):
         if not self.nTP:
             self.nTP = super().TruePositiveCount(self.interface, self.positive_couplings)
         return self.nTP
 
-    def TruePositiveRate(self):
+    def Precision(self):
         if not self.nTP:
             self.nTP = self.TruePositiveCount()
         nCouplings = len(self.positive_couplings)
         if nCouplings == 0: return 0
-        return super().TruePositiveRate(self.nTP, nCouplings)
+        return super().Precision(self.nTP, nCouplings)
     
     def SpearmanCorrelation(self, query_analyzer):
         """
@@ -231,10 +226,23 @@ class MonomerAnalyzer(BaseAnalyzer):
         Tuple[float, float]
             The Spearman correlation coefficient and p-value.
         """
-        if not query_analyzer:
-            return 0, 0
-        ranked_baseline = dict(sorted(self.raw_couplings.items(), key=lambda item: (item[0][0], item[0][1])))
-        ranked_query = dict(sorted(query_analyzer.raw_couplings.items(), key=lambda item: (item[0][0], item[0][1])))
+        def _df_to_pair_dict(df):
+            dfn = df.apply(pd.to_numeric, errors="coerce")
+            stacked = dfn.stack(future_stack=True)
+            return {(i, j): float(v) for (i, j), v in stacked.items() if np.isfinite(v)}
+
+        ranked_baseline = dict(
+            sorted(
+                _df_to_pair_dict(self.raw_couplings).items(),
+                key=lambda item: (item[0][0], item[0][1]),
+            )
+        )
+        ranked_query = dict(
+            sorted(
+                _df_to_pair_dict(query_analyzer.raw_couplings).items(),
+                key=lambda item: (item[0][0], item[0][1]),
+            )
+        )
         corr, pval = super().SpearmanCorrelation(ranked_baseline, ranked_query)
         return float(corr), float(pval)
 
@@ -252,7 +260,7 @@ class MonomerAnalyzer(BaseAnalyzer):
 
         nTP_Query = super().TruePositiveCount(self.interface, couplings_query)
         TPRfull = self.TruePositiveRatio(self.nTP, nTP_Query)
-        TPR = super().TruePositiveRate(nTP_Query, len(couplings_query))
+        TPR = super().Precision(nTP_Query, len(couplings_query))
         BI = self.BenchmarkIndex(TPRfull, TPR)
         Spearman = self.SpearmanCorrelation(query_analyzer)
         print(f'TP Baseline: {self.nTP};\tTP Query: {nTP_Query};\tTPRfull (%): {TPRfull:.2%};\tTPR (%): {TPR:.2%};\tBI: {BI:.3f};\tSpearman: {Spearman[0]:.3f}')
@@ -300,9 +308,14 @@ class MonomerAnalyzer(BaseAnalyzer):
 
         return plt.gcf()
 
+class LegacyComplexAnalyzer(BaseAnalyzer):
+    def __init__(self, ECfile_baseline=None):
+        super().__init__()
+        
+
 class ComplexAnalyzer(BaseAnalyzer):
-    def __init__(self, ECfile_baseline=None, saved_columns=None, EC_threshold=0.7, structure_file=None, chainA_name="A", chainA_length=None, chainB_name=None, distance_cutoff=8, switch_order=False):
-        super().__init__(EC_threshold, distance_cutoff)
+    def __init__(self, ECfile_baseline=None, group_name="couplings", saved_columns=None, EC_threshold=0.7, structure_file=None, chainA_name="A", chainA_length=None, chainB_name=None, distance_cutoff=8, switch_order=False):
+        super().__init__(EC_threshold, group_name, distance_cutoff)
         self.nTP = None
         self.positive_couplings = pd.DataFrame()
         self.saved_columns = saved_columns
@@ -319,12 +332,14 @@ class ComplexAnalyzer(BaseAnalyzer):
         self.interface = self.AnalyzeProteinInterface(chainA_handle, chainB_handle, self.distance_cutoff)
 
     def ReadCouplings(self, ECfile_baseline, switch_order=False):
+        # Python object as input: either a DataFrame or a numpy array
         if isinstance(ECfile_baseline, pd.DataFrame):
             self.raw_couplings = self._ensure_one_based_df(ECfile_baseline)
             self.interprotein_couplings = self._ensure_one_based_df(ECfile_baseline)
         elif isinstance(ECfile_baseline, np.ndarray):
             self.raw_couplings = self._ensure_one_based_df(pd.DataFrame(ECfile_baseline))
             self.AnalyzeInterProteinCouplings(chainA_length=self.chainA_length, saved_columns=self.saved_columns)
+        # File input: determine the format based on the file extension
         else:
             if ECfile_baseline.endswith('.csv'):
                 self.raw_couplings = self.ParseCSVOutput(ECfile_baseline)
@@ -333,7 +348,8 @@ class ComplexAnalyzer(BaseAnalyzer):
             elif ECfile_baseline.endswith('.npy'):
                 self.raw_couplings = self.ParseNumpyOutput(ECfile_baseline)
             else:
-                self.raw_couplings, self.saved_columns = self.ParseZarrOutput(ECfile_baseline)
+                # Zarr format has no extension, we treat it as the default case
+                self.raw_couplings, self.saved_columns = self.ParseZarrOutput(ECfile_baseline, self.group_name)
             self.raw_couplings = self._ensure_one_based_df(self.raw_couplings)
             self.AnalyzeInterProteinCouplings(chainA_length=self.chainA_length, saved_columns=self.saved_columns)
         self.interprotein_couplings = self._ensure_one_based_df(self.interprotein_couplings)
@@ -341,7 +357,7 @@ class ComplexAnalyzer(BaseAnalyzer):
             self.interprotein_couplings = self.interprotein_couplings.T
         self.AnalyzePositiveCouplings()
 
-    def AnalyzeInterProteinCouplings(self, chainA_length=None, saved_columns=None, switch_order=False):
+    def AnalyzeInterProteinCouplings(self, chainA_length=None, saved_columns=None):
         # Determine inter-protein extraction method:
         # chainA_length takes precedence; then an explicit saved_columns; then columns
         # embedded in the zarr file; raise only if none of these are available.
@@ -394,52 +410,87 @@ class ComplexAnalyzer(BaseAnalyzer):
         inter.columns = col_labels
         return inter
 
-    def SumUpRawCouplings(self):
-        if self.raw_couplings.empty:
-            raise RuntimeError('No raw couplings found')
-        vals = pd.to_numeric(self.raw_couplings.values.ravel(), errors="coerce")
-        if np.isnan(vals).all():
-            raise RuntimeError('No raw couplings found')
-        return float(np.nansum(vals))
+    def FilterMaskedByBitmask(self, bitmask, source_df):
+        """
+        Restore interprotein row and column labels from an msv saved-column bitmask.
 
-    def SumUpNormalizedCouplings(self, N_eff, L):
-        if self.raw_couplings.empty:
-            raise RuntimeError('No raw couplings found')
-        constant = 1 + (N_eff / L) ** -0.5
-        vals = pd.to_numeric(self.raw_couplings.values.ravel(), errors="coerce")
-        vals = vals[~np.isnan(vals)]
-        if vals.size == 0:
-            raise RuntimeError('No raw couplings found')
-        abs_min = abs(np.nanmin(vals))
-        if abs_min == 0:
-            raise RuntimeError('Cannot normalize: minimum absolute score is 0')
-        return float(np.sum((vals / abs_min) / constant))
+        The bitmask stored beside a coupling matrix carries the same retained
+        columns the zarr `saved_columns` attribute used to, so it is unpacked
+        and handed to `FilterMaskedBySavedColumns()`. Labels come back 1-based,
+        chain A on the rows and chain B on the columns.
 
-    def SumUpNormalizedInterProtCouplings(self, N_eff, L):
-        if self.interprotein_couplings.empty:
-            raise RuntimeError('No interprotein couplings found')
-        constant = 1 + (N_eff / L) ** -0.5
-        vals = pd.to_numeric(self.interprotein_couplings.values.ravel(), errors="coerce")
-        vals = vals[~np.isnan(vals)]
-        if vals.size == 0:
-            raise RuntimeError('No interprotein couplings found')
-        abs_min = abs(np.nanmin(vals))
-        if abs_min == 0:
-            raise RuntimeError('Cannot normalize: minimum absolute score is 0')
-        return float(np.sum((vals / abs_min) / constant))
+        Parameters
+        ----------
+        `bitmask` — bytes
+            Bitmask blob from the pair's msv record
+        `source_df` — pandas.DataFrame
+            Interprotein block to relabel, as returned by
+            `GetInterProtCouplingsByChainALength()`
 
-    def MaxNormalizedInterProtCouplings(self, N_eff, L):
-        if self.interprotein_couplings.empty:
-            raise RuntimeError('No interprotein couplings found')
+        Returns
+        -------
+        `pandas.DataFrame`
+            The block with its residue numbering restored
+        """
+        saved_columns, _ = bitmask_to_saved_columns(bitmask)
+        if len(saved_columns) < 2:
+            raise RuntimeError(
+                'Bitmask must describe at least two monomers to label an interprotein block')
+        return self.FilterMaskedBySavedColumns(saved_columns, source_df)
+
+    def NormalizedCouplings(self, N_eff, full=False):
+        """
+        Convert the original coupling scores to EVcomplex scores.
+        Source: Hopf et al. eLife 2014;3:e03430
+
+        Parameters
+        ----------
+        `N_eff` — float
+            The effective number of sequences in the MSA
+        `full` — bool
+            If True, return the full normalized matrix; otherwise, return only the interprotein couplings.
+
+        Returns
+        -------
+        `pandas.DataFrame`
+            The normalized coupling score matrix
+
+        Raises
+        ------
+        `RuntimeError`
+            If no interprotein coupling was found
+        `DegenerateCouplingsError`
+            If the minimum absolute coupling score is 0 (a RuntimeError as well)
+        """
+        if full:
+            if self.raw_couplings.empty:
+                raise RuntimeError('No couplings found')
+            else:
+                df = self.raw_couplings.apply(pd.to_numeric, errors="coerce")
+        else:
+            if self.interprotein_couplings.empty:
+                raise RuntimeError('No interprotein couplings found')
+            else:
+                df = self.interprotein_couplings.apply(pd.to_numeric, errors="coerce")
+        if df.to_numpy().size == 0 or np.isnan(df.to_numpy()).all():
+            raise RuntimeError('No couplings found')
+
+        # The normaliser comes from the same matrix being normalised - the block
+        # is self-normalised.  Scaling one block by another block's minimum is
+        # not a self-consistent statistic.
+        L = self.raw_couplings.shape[0]
         constant = 1 + (N_eff / L) ** -0.5
-        vals = pd.to_numeric(self.interprotein_couplings.values.ravel(), errors="coerce")
-        vals = vals[~np.isnan(vals)]
-        if vals.size == 0:
-            raise RuntimeError('No interprotein couplings found')
-        abs_min = abs(np.nanmin(vals))
+        abs_min = abs(np.nanmin(df.to_numpy()))
         if abs_min == 0:
-            raise RuntimeError('Cannot normalize: minimum absolute score is 0')
-        return float(np.nanmax((vals / abs_min) / constant))
+            raise DegenerateCouplingsError('Cannot normalize: minimum absolute score is 0')
+
+        return (df / abs_min) / constant
+
+    def SumUpNormalizedCouplings(self, N_eff, full=False):
+        return float(np.nansum(self.NormalizedCouplings(N_eff, full).to_numpy()))
+
+    def MaxNormalizedCouplings(self, N_eff, full=False):
+        return float(np.nanmax(self.NormalizedCouplings(N_eff, full).to_numpy()))
 
     def GetBenchmarkIndex(self, ECfile_query):
         if type(self.interface) == None or not self.couplings_baseline: raise RuntimeError('No interface or couplings found')
@@ -449,7 +500,7 @@ class ComplexAnalyzer(BaseAnalyzer):
         TP_Query = self.TruePositiveCount(self.interface, couplings_query)
         if TP_Query == 0: raise RuntimeError(f'No true positive found for {ECfile_query}')
         TPRfull = self.TruePositiveRatio(self.TP_Baseline, TP_Query)
-        TPR = self.TruePositiveRate(TP_Query, len(couplings_query))
+        TPR = self.Precision(TP_Query, len(couplings_query))
         BI = self.BenchmarkIndex(TPRfull, TPR)
         print(f'TP Baseline: {self.TP_Baseline};\tTP Query: {TP_Query};\tTPRfull (%): {TPRfull:.2%};\tTPR (%): {TPR:.2%};\tBI: {BI:.3f}')
         return {'TP Baseline': self.TP_Baseline, 'TP Query': TP_Query, 'TPRfull': TPRfull, 'TPR': TPR, 'BI': BI}
@@ -471,7 +522,7 @@ class ComplexAnalyzer(BaseAnalyzer):
         def _df_to_pair_dict(df):
             dfn = df.apply(pd.to_numeric, errors="coerce")
             stacked = dfn.stack(future_stack=True)
-            return {(i, j): float(v) for (i, j), v in stacked.items()}
+            return {(i, j): float(v) for (i, j), v in stacked.items() if np.isfinite(v)}
 
         ranked_baseline = dict(
             sorted(
@@ -645,7 +696,7 @@ class ComplexAnalyzer(BaseAnalyzer):
             return 0
         return self.TruePositiveCount(self.interface, top_k.to_dict())
 
-    def TopKTruePositiveRate(self, k):
+    def TopKPrecision(self, k):
         """
         Calculate the true positive rate among the top-k interprotein coupling pairs.
 
@@ -675,3 +726,254 @@ class ComplexAnalyzer(BaseAnalyzer):
         tp_count = self.TruePositiveCount(self.interface, top_k.to_dict())
 
         return tp_count / k
+
+
+class BaseCalibrator(object):
+    """Maps a pair's coupling matrix into a calibrated interaction probability.
+
+    ``RANKER``
+        Selected to maximise AUPRC at the benchmark prevalence.  Scores EVERY
+        pair on a graded scale, which is what `log_lr` and `pcontact` need.
+    ``DETECTOR``
+        Selected to maximise AUPRC at `PI`, i.e. tuned on the extreme head of the
+        ranking where a proteome-scale screen actually operates.  Decides
+        `high_precision_hit` and nothing else.
+    """
+
+    #: assumed proteome-wide interaction prevalence
+    PI = 1e-3
+    #: logit of the 0.12343 training prevalence the slopes were fitted at
+    LOGIT_TAU = -1.9603207131817926
+    LOGIT_PI = -6.906754778648554
+    #: log(3984 labelled negatives) - the finest likelihood ratio they can show
+    MAX_LOG_LR = 8.290041618704489
+    LOW_CUT = 0.8734290196703057
+
+    RANKER = None
+    DETECTOR = None
+    #: Fewest alignment rows (B) a pair needs to be scored; None = no minimum.
+    #: Below it `Calibrate(..., n_sequences=B)` returns the score-less result
+    #: whatever the matrix holds. Set on the plmDCA calibrator only: GaussDCA's
+    #: screen scores (the cascade's ranking) were computed without it.
+    MIN_SEQUENCES = None
+
+    def __init__(self, pi=None):
+        if pi is not None:
+            self.PI = float(pi)
+            self.LOGIT_PI = float(np.log(self.PI / (1.0 - self.PI)))
+
+    # -- feature helpers ------------------------------------------------------
+    @staticmethod
+    def _normalized_entropy(counts, k):
+        """Shannon entropy of `counts` over log(k), so it does not track size.
+
+        Normalising by log(k) rather than by the number of residues is what makes
+        this size-invariant: k top pairs can touch at most k distinct residues,
+        however long the proteins are.
+        """
+        p = counts[counts > 0].astype(np.float64)
+        if p.size == 0 or k <= 1:
+            return 0.0
+        p = p / p.sum()
+        return float(-(p * np.log(p)).sum() / np.log(k))
+
+    def _feature(self, S, flat, name):
+        if name == "mean_cn":
+            return float(flat.mean())
+        if name.startswith("frac_above_"):
+            t = float(name[len("frac_above_"):].replace("p", "."))
+            return float((flat >= t).sum()) / flat.size
+        if name == "max_cn":
+            return float(flat.max())
+        if name == "max_cn_sq":
+            peak = float(flat.max())
+            return float(np.sign(peak) * peak * peak)
+        if name == "max_cn_log":
+            return float(np.log1p(max(float(flat.max()), 0.0)))
+        if name.startswith("conc_entropy_"):
+            k = min(int(name[len("conc_entropy_"):]), flat.size)
+            idx = np.argpartition(flat, flat.size - k)[flat.size - k:]
+            rows, cols = np.unravel_index(idx, S.shape)
+            return 0.5 * (self._normalized_entropy(np.bincount(rows), k)
+                          + self._normalized_entropy(np.bincount(cols), k))
+        raise KeyError(f"unknown calibration feature {name!r}")
+
+    def _model_log_lr(self, analyzer, model, N_eff):
+        """Evidence (log likelihood ratio) one model assigns to this pair."""
+        S = analyzer.NormalizedCouplings(N_eff).to_numpy(dtype=float)
+        flat = S.ravel()
+        flat = flat[np.isfinite(flat)]
+        if flat.size == 0:
+            raise ValueError("normalised matrix has no finite entries")
+        x = np.array([self._feature(S, flat, n) for n in model["features"]])
+        x = (x - np.asarray(model["mean"])) / np.asarray(model["scale"])
+        return float(x @ np.asarray(model["coef"]) + model["b0"] - self.LOGIT_TAU)
+
+    # -- public API -----------------------------------------------------------
+    def ConfidenceFlag(self, coverage):
+        """Reliability flag from coverage-per-length (M_eff / L).
+
+        A DATA-QUALITY judgement - is the alignment deep enough for DCA to say
+        anything - and independent of how high the pair scores.
+
+        Returns
+        -------
+        `bool`
+            False (low confidence) when M_eff / L < LOW_CUT, otherwise True
+            (high confidence).
+        """
+        return False if coverage < self.LOW_CUT else True
+
+    def _scoreless(self, coverage):
+        """The defined result of a pair that has no score (see `Calibrate`)."""
+        return {
+            "log_lr_raw": float('nan'),
+            "pcontact": float('nan'),
+            "confidence_flag": False,
+            "high_precision_hit": False,
+            "neffoverL": coverage,
+        }
+
+    def Calibrate(self, analyzer, N_eff, n_sequences=None):
+        """Score one pair.
+
+        Parameters
+        ----------
+        `analyzer` — ComplexAnalyzer
+            Built on the pair's coupling matrix, so that `interprotein_couplings`
+            holds the inter-protein block restricted to the retained columns.
+        `N_eff` — float
+            Effective (reweighted) sequence count of the concatenated alignment.
+        `n_sequences` — int (optional)
+            The alignment's row count B. With `MIN_SEQUENCES` set (plmDCA),
+            B < MIN_SEQUENCES gives the score-less result below.
+
+        Returns
+        -------
+        `dict`
+            `log_lr_raw` — float
+                Ranker log likelihood ratio, the prevalence-free evidence for an
+                interaction.  UNCAPPED: cap it at `MAX_LOG_LR` before turning it
+                into a probability at another prior, i.e.
+                ``P = sigmoid(min(log_lr_raw, MAX_LOG_LR) + logit(q))``.
+                Uncapped values above the cap (up to ~120 on the benchmark) keep
+                the strongest pairs rankable but carry no extra calibrated
+                evidence.
+            `pcontact` — float
+                Interaction probability at `PI`, computed from the capped
+                evidence, so it never exceeds ``sigmoid(MAX_LOG_LR + LOGIT_PI)``
+                (0.7995 at PI = 1e-3).
+            `confidence_flag` — bool
+                False for low, True for high; see `ConfidenceFlag`.
+            `high_precision_hit` — bool
+                Whether the DETECTOR's evidence reaches `DETECTOR["hit_log_lr"]`,
+                its held-out 0.1%-FPR operating point.
+            `neffoverL` — float
+                M_eff / L, the coverage the confidence flag is read from.
+
+        Every key is a column of the couplings table: callers spread this dict
+        into row updates (`massiveilance._coupling_result_info`), so a key with
+        no column raises there. Do not add one without the column and writer.
+
+        When the coupling matrix cannot be normalised (minimum absolute score
+        0: an alignment of one or two distinct sequences, B <= 3 on the screen)
+        `log_lr_raw` and `pcontact` are NaN (NULL once stored),
+        `high_precision_hit` and `confidence_flag` are False, and the reason is
+        logged at WARNING; the pair then counts as finished without a score
+        rather than failed. The reason is *not* stored: a degenerate pair is a
+        DONE row with a NULL score, indistinguishable in the DB from any other
+        NULL-score DONE row.
+
+        An alignment of B < `MIN_SEQUENCES` rows (plmDCA: B <= 3) gets the same
+        score-less result even when its matrix can be normalised. On such an
+        alignment (Beff 1-2) the GPU optimiser's round-off decides whether the
+        block is exactly 0 (score-less) or a near-constant ~1e-6 that
+        normalises into log_lr_raw ~14 (a top rank): 15 of 40 real B <= 3
+        screen pairs did the latter, so the outcome depended on the hardware.
+        """
+        if self.RANKER is None or self.DETECTOR is None:
+            raise NotImplementedError(
+                f"{type(self).__name__} defines no RANKER/DETECTOR constants")
+        L = int(analyzer.raw_couplings.shape[0])
+        coverage = float(N_eff) / float(L)
+        if (self.MIN_SEQUENCES is not None and n_sequences is not None
+                and int(n_sequences) < self.MIN_SEQUENCES):
+            logging.warning(f"degenerate alignment (B {int(n_sequences)} < {self.MIN_SEQUENCES}, "
+                            f"Beff {float(N_eff):.3g}, L {L}): finished without a score")
+            return self._scoreless(coverage)
+        # Both models normalise the same coupling matrix, so either call can hit the
+        # degenerate case; catch them together.
+        try:
+            log_lr_raw = self._model_log_lr(analyzer, self.RANKER, N_eff)
+            hit_log_lr = self._model_log_lr(analyzer, self.DETECTOR, N_eff)
+        except DegenerateCouplingsError as e:
+            logging.warning(f"{e}; degenerate alignment (Beff {float(N_eff):.3g}, L {L}): "
+                            "finished without a score")
+            return self._scoreless(coverage)
+        # logit(P at prior q) = log_lr + logit(q), so log_lr is the prevalence-free
+        # part.  The cap applies because with 3984 labelled negatives no
+        # likelihood ratio finer than 1/3984 can be demonstrated; only pcontact
+        # uses the capped value, log_lr_raw is returned as is.
+        log_lr = min(log_lr_raw, self.MAX_LOG_LR)
+        return {
+            "log_lr_raw": log_lr_raw,
+            "pcontact": float(1.0 / (1.0 + np.exp(-(log_lr + self.LOGIT_PI)))),
+            "confidence_flag": self.ConfidenceFlag(coverage),
+            "high_precision_hit": bool(hit_log_lr >= self.DETECTOR["hit_log_lr"]),
+            "neffoverL": coverage,
+        }
+
+
+class BuiltinPLMCalibrator(BaseCalibrator):
+    """Calibration fitted on plmDCA couplings.
+
+    Pooled held-out ranker: AUC 0.873, AUPRC 0.720, ECE 0.023.
+    """
+
+    LOW_CUT = 0.8734290196703057
+    #: B <= 3 is score-less (see `Calibrate`); no gated pair of the screen has
+    #: B < 15, so no calibration, reference or benchmark score changes.
+    MIN_SEQUENCES = 4
+
+    RANKER = {
+        "features": ("frac_above_0", "max_cn_sq", "conc_entropy_10"),
+        "coef": (1.261770011395687, 4.421236943580058, -0.44171569920052084),
+        "mean": (0.1871615664329687, 0.7600967167561608, 0.9547690956719593),
+        "scale": (0.08127383738222799, 2.416452373788886, 0.04797641421035466),
+        "b0": -2.4838705529482583,
+    }
+    DETECTOR = {
+        "features": ("frac_above_1p25",),
+        "coef": (49.21454021348768,),
+        "mean": (1.0326145352227491e-05,),
+        "scale": (0.0001812544100640886,),
+        "b0": 0.5211322518556427,
+        # held-out 0.1%-FPR operating point; fires on 159 positives / 2 negatives
+        "hit_log_lr": 1.4813428297931597,
+    }
+
+
+class BuiltinGaussCalibrator(BaseCalibrator):
+    """Calibration fitted on GaussDCA couplings.
+
+    Pooled held-out ranker: AUC 0.884, AUPRC 0.709, ECE 0.022.
+    """
+
+    LOW_CUT = 1.5964534737486649
+
+    RANKER = {
+        "features": ("frac_above_0", "max_cn_sq"),
+        "coef": (1.58675901061756, 1.39192051940705),
+        "mean": (0.16203104713451555, 0.7566148060584378),
+        "scale": (0.09029099655236972, 2.4423143207822986),
+        "b0": -2.9314009156717273,
+    }
+    DETECTOR = {
+        "features": ("frac_above_0p001", "max_cn_log"),
+        "coef": (1.517195400105569, 0.5592752338008525),
+        "mean": (0.1603621965835015, 0.5276021495776804),
+        "scale": (0.08956596002756717, 0.18479331879786745),
+        "b0": -3.0370236622651228,
+        # held-out 0.1%-FPR operating point; fires on 148 positives / 5 negatives
+        "hit_log_lr": 3.1020144107309235,
+    }
