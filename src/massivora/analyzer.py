@@ -8,7 +8,7 @@ import pandas as pd
 import zarr
 from ost import io
 from ost.geom import MinDistance, Vec3List
-from scipy.stats import ecdf, spearmanr
+from scipy.stats import binom, ecdf, spearmanr
 
 from massivora.utils import bitmask_to_saved_columns
 
@@ -519,6 +519,56 @@ class ComplexAnalyzer(BaseAnalyzer):
         BI = self.BenchmarkIndex(TPRfull, TPR)
         print(f'TP Baseline: {self.TP_Baseline};\tTP Query: {TP_Query};\tTPRfull (%): {TPRfull:.2%};\tTPR (%): {TPR:.2%};\tBI: {BI:.3f}')
         return {'TP Baseline': self.TP_Baseline, 'TP Query': TP_Query, 'TPRfull': TPRfull, 'TPR': TPR, 'BI': BI}
+
+    def IsSharedSource(self):
+        """
+        Whether this pair's inter-protein couplings carry a shared-source line.
+        In this case one protein is coupling to itself.
+
+        Returns
+        -------
+        `bool`
+            True if the couplings carry a line
+
+        Raises
+        ------
+        `RuntimeError`
+            If there are no inter-protein couplings to look at
+        """
+        # The chance that a pair with no line is flagged
+        alpha = 1e-3
+
+        # The block; an error if it holds no finite coupling
+        block = self._numeric_frame(self.interprotein_couplings).to_numpy(dtype=np.float32)
+        finite = np.isfinite(block)
+        n = int(finite.sum())
+        if block.ndim != 2 or n == 0:
+            raise RuntimeError('No interprotein couplings found')
+
+        # Without a 2x2 square there are no neighbours, so no line
+        if min(block.shape) < 2 or n < 2:
+            return False
+
+        # Non-finite cells sit below every coupling, so they never count as strong
+        block = np.where(finite, block, -np.inf)
+
+        # Each 2x2 square's diagonal and anti-diagonal pair, valued at its weaker cell
+        diag = np.minimum(block[:-1, :-1], block[1:, 1:])
+        anti = np.minimum(block[:-1, 1:], block[1:, :-1])
+
+        # The weakest value inside the top K, for K = 2, 4, 8, ... up to n
+        ks = 2 ** np.arange(1, int(np.log2(n)) + 1)
+        cutoffs = np.sort(block[finite])[n - ks]
+
+        # Pairs with both cells inside the top K, each way
+        d = np.array([np.count_nonzero(diag >= c) for c in cutoffs])
+        a = np.array([np.count_nonzero(anti >= c) for c in cutoffs])
+
+        # Without a line each pair goes either way at even odds: D ~ Binomial(D + A, 1/2)
+        p = binom.sf(d - 1, np.maximum(d + a, 1), 0.5)
+
+        # The best K, paid for by how many were tried
+        return bool(min(1.0, float(p.min()) * len(ks)) < alpha)
 
     def SpearmanCorrelation(self, query_analyzer):
         """

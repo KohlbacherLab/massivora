@@ -1414,10 +1414,10 @@ def test_gpu_executor_runs_a_costaware_cascade_to_the_end(tmp_path, couple, monk
     apply = executor._db_apply_results
     names = {r['id']: r['name'] for r in _couplings(tmp_path).values()}
 
-    def with_truth(done, fail, skipped=()):           # the stand-in scores carry no plmDCA log_lr_raw
+    def with_truth(done, fail):           # the stand-in scores carry no plmDCA log_lr_raw
         for x in done:
             x['log_lr_raw'] = truth[names[x['id']]]
-        return apply(done, fail, skipped)
+        return apply(done, fail)
 
     monkeypatch.setattr(executor, '_db_apply_results', with_truth)
     conn = sqlite3.connect(tmp_path / 'job.db')

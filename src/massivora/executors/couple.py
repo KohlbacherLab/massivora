@@ -22,9 +22,7 @@ from dask.distributed import (Client, Nanny, Scheduler, SpecCluster,
                               TimeoutError, WorkerPlugin, wait)
 
 from massivora import cpp_bindings
-from massivora.alignment import (BinaryAlignment, SharedSourceError,
-                                 check_shared_source_strategy,
-                                 resolve_run_table_cache, resolve_shared_source)
+from massivora.alignment import BinaryAlignment
 from massivora.config import load_project_and_system_config
 from massivora.db import (STATUS, adaptive_cascade_step, adaptive_mode, apply_cascade, compute_file_hash,
                           connect_db_rw, reclaim_stale_claims,
@@ -77,16 +75,6 @@ class BaseCouplingExecutor(object):
         self.downsample_seed = int(down_cfg.get('seed', DOWNSAMPLE_SEED))
         self.reweighting_threshold = float(
             config.get('concatenate').get('reweighting_threshold', 0.8))
-        # What concatenate() does with a pair that glues a sequence to itself
-        self.shared_source_strategy = check_shared_source_strategy(
-            config.get('concatenate').get('shared-source_strategy', 'skip'))
-        # Where the monomers' shared-source run tables (built once per protein)
-        # are kept: 'auto' (default) under <project_path>/shared_source_cache,
-        # 'off' in memory per process, 'monomer' next to each monomer, or a
-        # directory (tmpfs on a ZFS host, say). The MSA tree is never written
-        # unless 'monomer' is asked for.
-        self.shared_source_cache = resolve_run_table_cache(
-            config.get('concatenate').get('shared-source_cache', 'auto'), project_path)
 
         coupling_cfg = config.get('couple')
         # False: pairs concatenated here are coupled from memory and not
@@ -172,13 +160,6 @@ class BaseCouplingExecutor(object):
                     downsample_to=None):
         """
         Concatenate a pair's monomer alignments on the fly.
-
-        Raises
-        ------
-        `SharedSourceError`
-            If the pair is shared-source and concatenate.shared-source_strategy
-            is 'skip' (or 'fix' left no species); the coordinator marks the
-            pair FAILED instead of retrying it
         """
         pair_name = pair.get('name')
         pid1 = pair.get('pid1')
@@ -187,8 +168,6 @@ class BaseCouplingExecutor(object):
             return BinaryAlignment(os.path.join(alignment_dir, pair_name))
         concatenated = _monomer(os.path.join(alignment_dir, pid1)) + \
             _monomer(os.path.join(alignment_dir, pid2))
-        resolve_shared_source(concatenated, self.shared_source_strategy, pair_name,
-                              cache=getattr(self, 'shared_source_cache', None))
         if downsample:
             seed = getattr(self, 'downsample_seed', DOWNSAMPLE_SEED)
             concatenated.Downsample_Randomly(to=downsample_to,
@@ -397,14 +376,12 @@ class BaseCouplingExecutor(object):
             self.db_conn.rollback()
             raise
 
-    def _db_apply_results(self, done_updates, fail_updates, skipped=()):
+    def _db_apply_results(self, done_updates, fail_updates):
         """
-        Commit finished pairs, count an attempt for failed ones (they are
-        claimed again until their attempts run out and they end FAILED), and
-        mark `skipped` ones FAILED at once: those are shared-source pairs,
-        which another attempt would not change.
+        Commit finished pairs, and count an attempt for failed ones (they are
+        claimed again until their attempts run out and they end FAILED).
         """
-        if not done_updates and not fail_updates and not skipped:
+        if not done_updates and not fail_updates:
             return 0
 
         cursor = self.db_conn.cursor()
@@ -467,19 +444,6 @@ class BaseCouplingExecutor(object):
                     [(STATUS['FAILED'], i) for i in fail_updates],
                 )
                 n += len(fail_updates)
-
-            if skipped:
-                cursor.executemany(
-                    f"""
-                    UPDATE {table}
-                    SET status = ?,
-                        claimed_at = NULL,
-                        job_id = NULL
-                    WHERE id = ?
-                    """,
-                    [(STATUS['FAILED'], i) for i in skipped],
-                )
-                n += len(skipped)
 
             self.db_conn.commit()
             return n
@@ -567,7 +531,7 @@ class BaseCouplingExecutor(object):
 
     def _store_score(self, result):
         """
-        Append the score a result carries to this job's shards and record where it went.
+        Append the score a result carries to this job's MSV shards and record where it went.
 
         Parameters
         ----------
@@ -856,7 +820,6 @@ class BaseCouplingExecutor(object):
 
         done_updates = []
         fail_ids = []
-        skipped_ids = []    # shared-source pairs, marked FAILED without a retry
 
         last_commit = float(time.time())
         terminating = False
@@ -864,21 +827,20 @@ class BaseCouplingExecutor(object):
         commit_every_tasks = self._commit_every(commit_every_tasks)
 
         def flush(force=False):
-            nonlocal done_updates, fail_ids, skipped_ids, last_commit, no_more_to_claim
-            if not done_updates and not fail_ids and not skipped_ids:
+            nonlocal done_updates, fail_ids, last_commit, no_more_to_claim
+            if not done_updates and not fail_ids:
                 return 0
 
             if not force:
-                if (len(done_updates) + len(fail_ids) + len(skipped_ids)) < int(commit_every_tasks) and (time.time() - last_commit) < float(commit_every_seconds):
+                if (len(done_updates) + len(fail_ids)) < int(commit_every_tasks) and (time.time() - last_commit) < float(commit_every_seconds):
                     return 0
 
             self._flush_scores()
-            n = self._db_apply_results(done_updates, fail_ids, skipped_ids)
+            n = self._db_apply_results(done_updates, fail_ids)
             self._checkpoint_wal()
             self._check_shared_memory(inflight)
             done_updates = []
             fail_ids = []
-            skipped_ids = []
             last_commit = float(time.time())
             if n and not terminating:
                 self._adaptive_tick()
@@ -962,9 +924,6 @@ class BaseCouplingExecutor(object):
                         continue
                     try:
                         res = self._store_score(future.result())
-                    except SharedSourceError as e:
-                        logging.warning(f"Task {task_id}: {e}; marking it FAILED")
-                        skipped_ids.append(task_id)
                     except Exception:
                         logging.exception(f"Task {task_id} failed")
                         fail_ids.append(task_id)
@@ -1885,8 +1844,7 @@ class SessionGPUExecutor(BaseCouplingExecutor):
             collect = self.collect_score
 
         work = queue.Queue(maxsize=self.gpu_workers * 2)
-        # skipped: shared-source pairs, marked FAILED without a retry
-        done_updates, fail_updates, released, skipped = [], [], [], []
+        done_updates, fail_updates, released = [], [], []
         skipped_by_stage = [0]              # pairs the stage left unscored (depth gate)
         lock = threading.Lock()
         # An illegal address and its like corrupt the context every session in
@@ -1993,10 +1951,6 @@ class SessionGPUExecutor(BaseCouplingExecutor):
                     with lock:
                         done_updates.append(self._store_score(row))
                     clock.add(**spent)
-                except SharedSourceError as e:
-                    logging.warning("Pair %s: %s; marking it FAILED", pair['id'], e)
-                    with lock:
-                        skipped.append(pair['id'])
                 except Exception:
                     logging.exception("Pair %s failed", (pair or {}).get('id'))
                     with lock:
@@ -2013,17 +1967,17 @@ class SessionGPUExecutor(BaseCouplingExecutor):
 
         def flush(force=False):
             with lock:
-                if not force and len(done_updates) + len(fail_updates) + len(skipped) < commit_every:
+                if not force and len(done_updates) + len(fail_updates) < commit_every:
                     return
                 # Scores behind these rows must be on disk before the rows are committed.
                 self._flush_scores()
-                d, f, r, s = list(done_updates), list(fail_updates), list(released), list(skipped)
-                done_updates.clear(); fail_updates.clear(); released.clear(); skipped.clear()
-            if d or f or s:
-                self._db_apply_results(d, f, s)
+                d, f, r = list(done_updates), list(fail_updates), list(released)
+                done_updates.clear(); fail_updates.clear(); released.clear()
+            if d or f:
+                self._db_apply_results(d, f)
             if r:
                 self._db_unclaim(r)
-            if (d or f or s) and not halt.is_set():
+            if (d or f) and not halt.is_set():
                 self._adaptive_tick()
 
         try:

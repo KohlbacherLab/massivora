@@ -255,7 +255,7 @@ def test_recovery_applies_the_rule_with_the_stored_alignments_b(tmp_path, monkey
     importlib.import_module('massivora.massiveilance')
     massiveilance = sys.modules['massivora.massiveilance']
     from test_msv import _couple_project, _couplings
-    from test_shared_source import _monomer
+    from test_downsample_seed import _monomer
     from massivora.db import get_hashed_file_path
     from massivora.utils import ShardWriter
 

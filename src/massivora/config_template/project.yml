@@ -73,30 +73,7 @@ concatenate:
   db_table: couplings
   # method for pairing sequences in concatenated alignment
   method: best_hit
-  # when a pair is shared-source, what to do:
-  #   skip: log the pair and mark it FAILED (default)
-  #   fix:  remove those species and go on with the rest
-  shared-source_strategy: skip
-  # The check uses each monomer's residue runs (run tables), computed once
-  # per protein and saved so that every process and run maps the same copy.
-  # Each saved table carries a fingerprint of the monomer it was built from
-  # (shape, species, a sample of rows and the files of its zarr 'align'
-  # array) and is rebuilt when the monomer's store is written again. Where
-  # they are kept:
-  #   auto:    <project_path>/shared_source_cache (default); the monomer
-  #            tree is never written
-  #   off:     in memory only, per process (every process builds the tables
-  #            of the monomers it meets: about 0.3 s per pair)
-  #   monomer: next to each monomer (<monomer>/shared_source_k10/); only for
-  #            an MSA tree this project owns and may write
-  #   a directory (relative to the project path): keep them there, one
-  #            subdirectory per monomer. Mapping the tables is cheap on tmpfs
-  #            (/dev/shm) and ext4/xfs, but not on ZFS or BeeGFS: there point
-  #            this at /dev/shm/<something> (about 3x the monomers' size in
-  #            RAM: 47 GB for the 1,554 H. pylori proteins)
-  # A location that cannot be written is logged once (WARNING) and the
-  # tables are then built in memory, as with 'off'.
-  shared-source_cache: auto
+
   reweighting:
     enabled: true
     threshold: 0.8
@@ -127,10 +104,6 @@ couple:
   eps_g: 1e-3      # GPU path: stop a site on max |gradient| <= eps_g
   maxit: 200
   fp16_history: false  # GPU path: L-BFGS history in fp16 (approximation, 1.12x)
-  # Screen profile (plmDCA after a cascade): fp16_history: true and maxit: 50,
-  # with no B cap below the default 30,000 (1.42x; on the labelled he2021 set
-  # 0 to +1 detector hits vs production; a 10k or 5k cap compresses deep true
-  # hits and is not recommended).
   fast_approximation: false
   site_batch: 24  # GPU: sites optimised in lockstep per pair (an upper bound)
 
@@ -311,10 +284,6 @@ concatenate:
   db_table: couplings
   # method for pairing sequences in concatenated alignment
   method: best_hit
-  # when a pair is shared-source, what to do:
-  #   skip: log the pair and mark it FAILED (default)
-  #   fix:  remove those species and go on with the rest
-  shared-source_strategy: skip
   reweighting:
     enabled: true
     threshold: 0.8

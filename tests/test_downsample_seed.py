@@ -11,16 +11,84 @@ calibration and reference scored their B > 30,000 pairs uncapped from the store,
 and this change does not touch that path.
 """
 import os
+import sqlite3
 import subprocess
 import sys
 
 import numpy as np
 import pytest
 
-from massivora.alignment import BinaryAlignment, _downsample_rows
+from massivora.alignment import BinaryAlignment, TextAlignment, _downsample_rows
+from massivora.db import STATUS, create_job_db
 from massivora.utils import DOWNSAMPLE_SEED, downsample_rng
 
-from test_shared_source import _pair, _project, _text_monomer
+LEN_A, LEN_B = 60, 50
+
+
+def _monomer(matrix, species):
+    """A one-protein BinaryAlignment with one row per species (the query first)."""
+    align = BinaryAlignment()
+    align.matrix = np.asarray(matrix, dtype=np.int8)
+    align.species_list = ['Query'] + list(species)
+    align.species_index_map = list(range(len(align.species_list)))
+    align.species_list_map = {s: i for i, s in enumerate(align.species_list)}
+    align.saved_columns = [list(range(align.matrix.shape[1]))]
+    align.lengthes = [align.matrix.shape[1]]
+    return align
+
+
+def _pair_monomers(n_species=40, seed=0):
+    """Two random monomers over the same species."""
+    rng = np.random.default_rng(seed)
+    a = rng.integers(1, 21, size=(n_species + 1, LEN_A))
+    b = rng.integers(1, 21, size=(n_species + 1, LEN_B))
+    species = [f'sp{i}' for i in range(1, n_species + 1)]
+    return _monomer(a, species), _monomer(b, species)
+
+
+def _pair(**kwargs):
+    m1, m2 = _pair_monomers(**kwargs)
+    return m1 + m2
+
+
+def _text_monomer(prefix, matrix):
+    """A TextAlignment of one protein whose records carry OX= taxids 1..n."""
+    from Bio.Seq import Seq
+    from Bio.SeqRecord import SeqRecord
+    letters = np.array(list('-ACDEFGHIKLMNPQRSTVWY'))
+    records = [SeqRecord(Seq(''.join(letters[row])), id=f'{prefix}{i}', name=f'{prefix}{i}',
+                         description=f'OS=Species {i} OX={i + 1000}')
+               for i, row in enumerate(np.asarray(matrix))]
+    return TextAlignment(records)
+
+
+def _project(tmp_path, n_pairs=2):
+    """Monomers A<i>, B<i> on disk and a job database with pairs A<i>-B<i>."""
+    cfg = {
+        'project': {'project_path': str(tmp_path)},
+        'paths': {'monomers': 'msa', 'couplings': 'ecs'},
+        'database': {'backend': 'sqlite', 'filename': 'job.db'},
+        'align': {'db_table': 'alignments', 'col_gap_threshold': 0.5},
+        'concatenate': {'downsample': {'enabled': False, 'to': 30000}},
+        'couple': {'db_table': 'couplings', 'claim_batch_size': 8},
+    }
+    os.makedirs(tmp_path / 'msa', exist_ok=True)
+    os.makedirs(tmp_path / 'ecs', exist_ok=True)
+    for i in range(n_pairs):
+        m1, m2 = _pair_monomers(seed=i)
+        m1.To_Zarr(str(tmp_path / 'msa' / f'A{i}'))
+        m2.To_Zarr(str(tmp_path / 'msa' / f'B{i}'))
+    create_job_db(cfg)
+    conn = sqlite3.connect(tmp_path / 'job.db')
+    conn.executemany('INSERT INTO alignments (pid, length) VALUES (?, ?)',
+                     [(f'A{i}', LEN_A) for i in range(n_pairs)]
+                     + [(f'B{i}', LEN_B) for i in range(n_pairs)])
+    conn.executemany('INSERT INTO couplings (name, pid1, pid2, status, length) VALUES (?, ?, ?, ?, ?)',
+                     [(f'A{i}-B{i}', f'A{i}', f'B{i}', STATUS['NOOPT'], LEN_A + LEN_B)
+                      for i in range(n_pairs)])
+    conn.commit()
+    conn.close()
+    return cfg
 
 
 def _rows_kept(n_rows, to, seed):
@@ -106,7 +174,7 @@ def test_concatenation_stage_stores_the_same_draw(tmp_path, seed, same):
     """`_run_concatenate` (the concatenate stage) twice into two trees."""
     from massivora.db import get_hashed_file_path
     from massivora.executors import concatenate
-    _project(tmp_path, 'skip', n_pairs=1, shared_pairs=())
+    _project(tmp_path, n_pairs=1)
     out = []
     for i, s in enumerate((0, seed)):
         ecs = tmp_path / f'ecs{i}'
@@ -124,7 +192,7 @@ def test_coupling_stage_concatenates_with_the_configured_seed(tmp_path):
     alignment): the configured seed and the name fix the rows."""
     pytest.importorskip('ost', exc_type=ImportError)    # the executors import the analyzer
     from massivora.executors import couple
-    cfg = _project(tmp_path, 'skip', n_pairs=1, shared_pairs=())
+    cfg = _project(tmp_path, n_pairs=1)
     cfg['concatenate']['downsample'] = {'enabled': True, 'to': 20, 'seed': 7}
     pair = {'name': 'A0-B0', 'pid1': 'A0', 'pid2': 'B0'}
     ex = couple.BaseCouplingExecutor(cfg)
