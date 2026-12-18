@@ -1,4 +1,6 @@
 import logging
+import os
+import warnings
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -38,6 +40,19 @@ class BaseAnalyzer(object):
         if vals.min() == 0:
             vals = vals + 1
         return pd.Index(vals)
+
+    @staticmethod
+    def _numeric_frame(df):
+        """`df` with every column numeric, non-numbers as NaN.
+
+        `df.apply(pd.to_numeric, errors="coerce")` does this one column at a
+        time, which takes a fifth of a second on a 5000-wide matrix even when,
+        as for every score matrix, the columns are numbers already. Those are
+        returned as they are, which is what `pd.to_numeric` does with them.
+        """
+        if all(pd.api.types.is_numeric_dtype(t) for t in df.dtypes):
+            return df
+        return df.apply(pd.to_numeric, errors="coerce")
 
     @classmethod
     def _ensure_one_based_df(cls, df):
@@ -369,7 +384,7 @@ class ComplexAnalyzer(BaseAnalyzer):
         self.interprotein_couplings = self._ensure_one_based_df(inter)
 
     def AnalyzePositiveCouplings(self):
-        inter = self.interprotein_couplings.apply(pd.to_numeric, errors="coerce")
+        inter = self._numeric_frame(self.interprotein_couplings)
         self.positive_couplings = inter.where(inter >= self.EC_threshold)
         if self.positive_couplings.notna().sum().sum() == 0:
             self.positive_couplings = pd.DataFrame()
@@ -466,12 +481,12 @@ class ComplexAnalyzer(BaseAnalyzer):
             if self.raw_couplings.empty:
                 raise RuntimeError('No couplings found')
             else:
-                df = self.raw_couplings.apply(pd.to_numeric, errors="coerce")
+                df = self._numeric_frame(self.raw_couplings)
         else:
             if self.interprotein_couplings.empty:
                 raise RuntimeError('No interprotein couplings found')
             else:
-                df = self.interprotein_couplings.apply(pd.to_numeric, errors="coerce")
+                df = self._numeric_frame(self.interprotein_couplings)
         if df.to_numpy().size == 0 or np.isnan(df.to_numpy()).all():
             raise RuntimeError('No couplings found')
 
@@ -726,6 +741,331 @@ class ComplexAnalyzer(BaseAnalyzer):
         tp_count = self.TruePositiveCount(self.interface, top_k.to_dict())
 
         return tp_count / k
+
+
+#: The 21 states of a J block, in the order the optimisers use: gap (0) first,
+#: then the amino acids. `compute_score` excludes state 0 from the norm.
+J_ALPHABET = '-ACDEFGHIKLMNPQRSTVWY'
+_LOWER_ALPHABET = 'acdefghiklmnpqrstvwy'
+
+
+def decode_alignment_row(row):
+    """Turn one encoded alignment row back into text.
+
+    The encoding is the one `TextAlignment.Get_Numpy_Array(mapped=True)`
+    writes: gap 0, upper case 1..20, lower case -20..-1, anything else 21.
+    """
+    out = []
+    for v in np.asarray(row, dtype=int):
+        if 0 <= v <= 20:
+            out.append(J_ALPHABET[v])
+        elif -20 <= v < 0:
+            out.append(_LOWER_ALPHABET[v + 20])
+        else:
+            out.append('X')
+    return ''.join(out)
+
+
+def j_block_norm(block, gap_idx=0):
+    """Frobenius norm of a J block without its gap row and column, as `compute_score` takes it."""
+    b = np.asarray(block, dtype=float)
+    keep = np.ones(b.shape[0], dtype=bool)
+    keep[gap_idx] = False
+    return float(np.sqrt(np.sum(b[np.ix_(keep, keep)] ** 2)))
+
+
+class WebviewAnalyzer(ComplexAnalyzer):
+    """A pair's coupling matrix, with the views `massivora webview` draws.
+
+    Built like a `ComplexAnalyzer` from the full (lenA + lenB) square matrix,
+    so `raw_couplings` is the whole matrix labelled 1..L and
+    `interprotein_couplings` the chain A x chain B block labelled by each
+    chain's own 1-based residue numbers (only the retained columns, when
+    `saved_columns` is given). Use `FromScoreRecord` for an msv shard record
+    and `FromZarr` for a pair stored by the zarr pipeline.
+    """
+
+    def __init__(self, ECfile_baseline=None, group_name="couplings", saved_columns=None, EC_threshold=0.7, structure_file=None, chainA_name="A", chainA_length=None, chainB_name=None, distance_cutoff=8, switch_order=False, pair_name=None, N_eff=None):
+        super().__init__(ECfile_baseline, group_name, saved_columns, EC_threshold, structure_file, chainA_name, chainA_length, chainB_name, distance_cutoff, switch_order)
+        if not hasattr(self, 'interface'):
+            self.interface = None
+        self.pair_name = pair_name
+        self.N_eff = None if N_eff is None else float(N_eff)
+        self._inter_blocks = {}
+
+    # -- construction ---------------------------------------------------------
+    @classmethod
+    def FromScoreRecord(cls, record, chainA_length=None, N_eff=None, pair_name=None):
+        """
+        Build from a record of `utils.read_score_record()`.
+
+        Parameters
+        ----------
+        `record` — dict
+            The unpacked msv record (`matrix`, `saved_columns`, `lengthes`, `name`)
+        `chainA_length` — int (optional)
+            Full width of chain A; read from the record's `lengthes` when omitted
+        `N_eff` — float (optional)
+            Effective sequence count, needed for normalised scores
+        `pair_name` — str (optional)
+            Defaults to the name stored in the record
+        """
+        lengthes = list(record.get('lengthes') or [])
+        if chainA_length is None:
+            if not lengthes:
+                raise ValueError(f"record '{record.get('name')}' carries no monomer lengths; "
+                                 "pass chainA_length")
+            chainA_length = lengthes[0]
+        saved = record.get('saved_columns') or None
+        if saved is not None and len(saved) < 2:
+            saved = None
+        return cls(np.asarray(record['matrix']), saved_columns=saved,
+                   chainA_length=int(chainA_length), EC_threshold=0,
+                   pair_name=pair_name or record.get('name'), N_eff=N_eff)
+
+    @classmethod
+    def FromZarr(cls, path, group_name="couplings", chainA_length=None, N_eff=None, pair_name=None):
+        """
+        Build from a pair zarr store of the older pipeline.
+
+        The store holds the matrix in `group_name` and the retained columns,
+        monomer widths and Beff in the attributes of its `align` array.
+        """
+        grp = zarr.open_group(path, mode='r')
+        matrix = grp[group_name][:]
+        attrs = dict(grp['align'].attrs) if 'align' in set(grp.array_keys()) else {}
+        lengthes = attrs.get('lengthes') or []
+        if chainA_length is None:
+            if len(lengthes) < 2:
+                raise ValueError(f"{path} records no monomer lengths; pass chainA_length")
+            chainA_length = lengthes[0]
+        saved = attrs.get('saved_columns') or None
+        if saved is not None and len(saved) < 2:
+            saved = None
+        if N_eff is None:
+            N_eff = attrs.get('Beff')
+        return cls(np.asarray(matrix), saved_columns=saved, chainA_length=int(chainA_length),
+                   EC_threshold=0, pair_name=pair_name or os.path.basename(os.fspath(path)),
+                   N_eff=N_eff)
+
+    # -- residue numbering ----------------------------------------------------
+    def ChainLengths(self):
+        """`(lenA, lenB)`: full alignment widths of the two chains."""
+        L = int(self.raw_couplings.shape[0])
+        a = int(self.chainA_length)
+        return a, L - a
+
+    def GlobalIndex(self, chain, residue):
+        """0-based position in the concatenated alignment of chain `chain`'s
+        1-based `residue`."""
+        a, b = self.ChainLengths()
+        r = int(residue)
+        chain = str(chain).upper()
+        if chain == 'A':
+            if not 1 <= r <= a:
+                raise ValueError(f"chain A has residues 1..{a}, not {r}")
+            return r - 1
+        if chain == 'B':
+            if not 1 <= r <= b:
+                raise ValueError(f"chain B has residues 1..{b}, not {r}")
+            return a + r - 1
+        raise ValueError(f"chain must be 'A' or 'B', not {chain!r}")
+
+    def ChainResidue(self, global_label):
+        """`(chain, residue)` of a 1-based position of the full matrix."""
+        a, b = self.ChainLengths()
+        g = int(global_label)
+        if not 1 <= g <= a + b:
+            raise ValueError(f"position {g} is outside 1..{a + b}")
+        return ('A', g) if g <= a else ('B', g - a)
+
+    # -- matrices -------------------------------------------------------------
+    def CouplingBlock(self, view="inter", normalized=False):
+        """
+        The matrix to draw.
+
+        Parameters
+        ----------
+        `view` — str
+            `inter` for the chain A x chain B block, `full` for the whole matrix
+        `normalized` — bool
+            EVcomplex-normalised scores (`NormalizedCouplings`, needs `N_eff`)
+            instead of the raw coupling scores
+
+        Returns
+        -------
+        `pandas.DataFrame`
+            float32 matrix; residue labels on both axes. The inter-protein
+            blocks are kept and handed out again, so do not modify them.
+        """
+        if view not in ("inter", "full"):
+            raise ValueError(f"view must be 'inter' or 'full', not {view!r}")
+        full = view == "full"
+        key = bool(normalized)
+        if not full and key in self._inter_blocks:
+            return self._inter_blocks[key]
+        if normalized:
+            if self.N_eff is None or not self.N_eff > 0:
+                raise ValueError("normalised scores need the effective sequence count (N_eff)")
+            df = self.NormalizedCouplings(self.N_eff, full=full)
+        else:
+            src = self.raw_couplings if full else self.interprotein_couplings
+            df = self._numeric_frame(src)
+        df = df.astype(np.float32)
+        # Only the inter-protein block is kept: the heatmap, the top pairs,
+        # heatmap clicks and the J page all ask for it. The full matrix of a
+        # 5000-residue pair would be another 100 MB per cached pair.
+        if not full:
+            self._inter_blocks[key] = df
+        return df
+
+    @staticmethod
+    def PoolForDisplay(df, max_cells=400):
+        """
+        Max-pool a matrix so neither side has more than `max_cells` cells.
+
+        A browser heatmap of a 3000 x 3000 matrix is 9M cells; pooling keeps
+        the strongest score of each bin, so high couplings stay visible.
+
+        Returns
+        -------
+        `dict`
+            `z` (pooled values), `x` / `y` (label of the first column / row of
+            each bin) and `factor` (`(rows, cols)` per bin; `(1, 1)` unpooled)
+        """
+        values = df.to_numpy(dtype=np.float32)
+        n_r, n_c = values.shape
+        fr = max(1, int(np.ceil(n_r / max_cells)))
+        fc = max(1, int(np.ceil(n_c / max_cells)))
+        if fr == 1 and fc == 1:
+            return {'z': values, 'x': list(df.columns), 'y': list(df.index), 'factor': (1, 1)}
+        pr, pc = -n_r % fr, -n_c % fc
+        padded = np.pad(values, ((0, pr), (0, pc)), constant_values=np.nan)
+        blocks = padded.reshape(padded.shape[0] // fr, fr, padded.shape[1] // fc, fc)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", category=RuntimeWarning)   # all-NaN bins
+            z = np.nanmax(blocks, axis=(1, 3))
+        return {'z': z, 'x': list(df.columns[::fc]), 'y': list(df.index[::fr]), 'factor': (fr, fc)}
+
+    @staticmethod
+    def KthStrongestScore(df, k, symmetric=False):
+        """
+        The `k`-th highest score among the residue pairs of a matrix.
+
+        Parameters
+        ----------
+        `df` — `pandas.DataFrame`
+            a coupling matrix (`CouplingBlock`)
+        `k` — int
+            rank of the score wanted, 1 for the highest
+        `symmetric` — bool
+            the matrix holds each pair twice (the full matrix): count only the
+            pairs above the diagonal
+
+        Returns
+        -------
+        `float` or `None`
+            None when the matrix has no more than `k` scored pairs
+        """
+        values = df.to_numpy(dtype=np.float32)
+        if symmetric:
+            # Row by row: np.triu_indices of a 5000-residue matrix takes seconds.
+            values = np.concatenate([values[i, i + 1:] for i in range(values.shape[0])]
+                                    or [np.empty(0, np.float32)])
+        values = values.ravel()
+        values = values[np.isfinite(values)]
+        if values.size <= k:
+            return None
+        return float(np.partition(values, values.size - k)[values.size - k])
+
+    @staticmethod
+    def StrongestCellInBin(df, row_label, col_label, factor=(1, 1)):
+        """
+        The cell with the highest score in the display bin that starts at
+        (`row_label`, `col_label`), as `(row_label, col_label, score)`.
+
+        With `factor` (1, 1) that is the cell itself.
+        """
+        fr, fc = (int(f) for f in factor)
+        r0 = df.index.get_loc(row_label)
+        c0 = df.columns.get_loc(col_label)
+        sub = df.iloc[r0:r0 + fr, c0:c0 + fc]
+        values = sub.to_numpy(dtype=np.float64)
+        if np.isnan(values).all():
+            return sub.index[0], sub.columns[0], float('nan')
+        r, c = np.unravel_index(np.nanargmax(values), values.shape)
+        return sub.index[r], sub.columns[c], float(values[r, c])
+
+    def TopPairsTable(self, k=20, normalized=False):
+        """
+        The `k` highest-scoring inter-protein residue pairs.
+
+        Returns
+        -------
+        `pandas.DataFrame`
+            Columns `rank`, `res_a`, `res_b`, `score`, highest first
+        """
+        if not isinstance(k, int) or k <= 0:
+            raise ValueError('k must be a positive integer')
+        block = self.CouplingBlock("inter", normalized=normalized)
+        values = block.to_numpy(dtype=np.float64)
+        flat = values.ravel()
+        idx = np.flatnonzero(np.isfinite(flat))
+        if idx.size == 0:
+            return pd.DataFrame(columns=['rank', 'res_a', 'res_b', 'score'])
+        # A partial sort: pandas stack + nlargest takes seconds on a 1500 x 1500 block.
+        # float16 scores tie often, so at the cut-off keep the first tied cells in
+        # matrix order, as nlargest does, rather than whichever the partition picks.
+        n = min(k, idx.size)
+        vals = flat[idx]
+        cut = np.partition(vals, idx.size - n)[idx.size - n]
+        above = idx[vals > cut]
+        sel = np.concatenate([above, idx[vals == cut][:n - above.size]])
+        sel = sel[np.lexsort((sel, -flat[sel]))]      # highest first; ties in matrix order
+        rows, cols = np.unravel_index(sel, values.shape)
+        return pd.DataFrame({
+            'rank': np.arange(1, n + 1),
+            'res_a': [int(a) for a in block.index[rows]],
+            'res_b': [int(b) for b in block.columns[cols]],
+            'score': flat[sel],
+        })
+
+    # -- J matrices -----------------------------------------------------------
+    def ScoreAt(self, gi, gj):
+        """Raw coupling score between 0-based positions `gi` and `gj`."""
+        return float(self.raw_couplings.iat[int(gi), int(gj)])
+
+    def ResiduePairJ(self, chain_i, res_i, chain_j, res_j, record):
+        """
+        The J block of one residue pair.
+
+        Parameters
+        ----------
+        `chain_i`, `res_i` / `chain_j`, `res_j`
+            Chain ('A' or 'B') and its 1-based residue number, for each residue
+        `record` — `utils.JRecord`
+            The pair's stored J record, or anything with `Block(i, j)` over
+            0-based positions of the score matrix
+
+        Returns
+        -------
+        `pandas.DataFrame`
+            `(q, q)` block, rows the states of residue i and columns those of
+            residue j, both labelled with `J_ALPHABET`; all NaN when the
+            record does not hold this residue pair
+        """
+        gi = self.GlobalIndex(chain_i, res_i)
+        gj = self.GlobalIndex(chain_j, res_j)
+        width = sum(self.ChainLengths())
+        if getattr(record, 'n', width) != width:
+            raise ValueError(f"the J record is {record.n} positions wide, the score matrix {width}")
+        block = np.asarray(record.Block(gi, gj))
+        q = block.shape[0]
+        if block.shape != (q, q) or q > len(J_ALPHABET):
+            raise ValueError(f"J source returned a block of shape {block.shape}")
+        labels = list(J_ALPHABET[:q])
+        return pd.DataFrame(block, index=labels, columns=labels)
+
 
 
 class BaseCalibrator(object):

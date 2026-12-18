@@ -25,6 +25,7 @@ def usage():
         "  massivora batch align <project_config.yml> [--system-config <system.yml>]\n"
         "  massivora batch concat <project_config.yml> [--system-config <system.yml>]\n"
         "  massivora batch couple <project_config.yml> [--system-config <system.yml>]\n"
+        "  massivora webview <project_config.yml> [--workdir <project_dir>] [--port 8050]\n"
         "  massivora sysconf\n\n"
     )
 
@@ -49,6 +50,27 @@ def _build_parser():
     _add_stage_subparsers(batch_p)
 
     sub.add_parser('sysconf', help='Open the user system config (~/.massivora.yml) in an editor')
+
+    web_p = sub.add_parser('webview', help='Browse the project status and results in a web browser')
+    web_p.add_argument('project_config', type=str, help='Path to project config YAML')
+    web_p.add_argument(
+        '--workdir',
+        type=str,
+        default=None,
+        help='Project directory on this machine, for results copied from where they were '
+             'computed; replaces project.project_path (default: project_path if it exists, '
+             'otherwise the directory of the config file)',
+    )
+    web_p.add_argument(
+        '--system-config',
+        type=str,
+        default=None,
+        help='Optional path to system config YAML (default: ~/.massivora.yml if present)',
+    )
+    web_p.add_argument('--host', type=str, default='127.0.0.1',
+                       help='Address to listen on (default: 127.0.0.1, this machine only)')
+    web_p.add_argument('--port', type=int, default=8050, help='Port to listen on (default: 8050)')
+    web_p.add_argument('--debug', action='store_true', help='Run the Dash server in debug mode')
 
     return p
 
@@ -210,6 +232,24 @@ def cmd_sysconf():
     return rv.returncode
 
 
+def cmd_webview(project_config, workdir, system_config, host, port, debug):
+    try:
+        import dash  # noqa: F401
+        import dash_bootstrap_components  # noqa: F401
+        import flask_caching  # noqa: F401
+        from massivora.webserver import serve
+    except ImportError as e:
+        raise SystemExit(
+            f"massivora webview needs Dash, Dash Bootstrap Components and Flask-Caching ({e}). "
+            "Install them with `pip install 'massivora[web]'` or "
+            "`conda install -c conda-forge dash dash-bootstrap-components flask-caching`.") from e
+    try:
+        return serve(project_config, workdir=workdir, system_config=system_config,
+                     host=host, port=port, debug=debug)
+    except (FileNotFoundError, ValueError) as e:
+        raise SystemExit(f"massivora webview: {e}") from e
+
+
 def main(argv=None):
     parser = _build_parser()
     args = parser.parse_args(argv)
@@ -226,6 +266,9 @@ def main(argv=None):
         return cmd_run(args.project_config, args.system_config, args.stage, mode='slurm')
     if args.command == 'sysconf':
         return cmd_sysconf()
+    if args.command == 'webview':
+        return cmd_webview(args.project_config, args.workdir, args.system_config,
+                           args.host, args.port, args.debug)
 
 
 if __name__ == '__main__':

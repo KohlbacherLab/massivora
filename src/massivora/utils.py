@@ -295,10 +295,16 @@ def matrix_from_upper_triangle(payload, n):
     if tri.size != expected:
         raise ValueError(
             f"Upper triangle holds {tri.size} values but a {n}x{n} matrix needs {expected}")
-    m = np.zeros((n, n), dtype=np.float16)
-    rows, cols = np.triu_indices(n)
-    m[rows, cols] = tri
-    return m + np.triu(m, 1).T
+    # Row by row: np.triu_indices() of a 5000-wide pair is two 100 MB index
+    # arrays, and the copy is slower than these n slices.
+    m = np.empty((n, n), dtype=np.float16)
+    start = 0
+    for i in range(n):
+        row = tri[start:start + n - i]
+        m[i, i:] = row
+        m[i:, i] = row
+        start += n - i
+    return m
 
 
 def pack_score_record(name, matrix, bitmask=b""):
@@ -640,6 +646,252 @@ def read_score_record(output_dir, prefix, file_id, offset, length, verify=True):
         raise ValueError(
             f"Shard {path} holds {len(buf)} bytes at offset {offset}, expected {length}")
     return unpack_score_record(buf, verify=verify)
+
+
+# -- J records ------------------------------------------------------------------
+#
+# <couple_table>_J_NNN.msv
+# The payload holds the J blocks of all or only some residue pairs:
+#
+#   offset      size          field
+#   0           4             K, the number of residue pairs held
+#   4           8 K           the pairs as uint32 (i, j): 0-based positions of
+#                             the score matrix, i < j, sorted
+#   4 + 8 K     2 * 441 * K   the blocks J_ij, float16, 21 x 21 each, in the
+#                             pairs' order: row a is state a of i, column b
+#                             state b of j, states gap first (J_ALPHABET)
+
+# Compressed data with zstd level 0
+MSV_DTYPE_J_FLOAT16 = 1
+
+J_STATES = 21
+J_BLOCK_BYTES = 2 * J_STATES * J_STATES
+_J_PAIR_BYTES = 8
+#: J records up to this size are read whole and their checksum checked. A larger
+#: one (every residue pair of a big pair is ~300 MB) is read one block at a time.
+J_READ_WHOLE_MAX_BYTES = 16 * 1024 ** 2
+
+
+def j_shard_prefix(couple_table):
+    """Shard name prefix of a couplings table's J records: shards are `<table>_J_000.msv`."""
+    return f"{couple_table}_J"
+
+
+def j_record_pair_count(n, payload_len):
+    """
+    The number of residue pairs a J record of width `n` holds in `payload_len` bytes.
+
+    Raises
+    ------
+    `ValueError`
+        If no J payload of a width-`n` matrix has that length
+    """
+    body = int(payload_len) - 4
+    if body < 0 or body % (_J_PAIR_BYTES + J_BLOCK_BYTES):
+        raise ValueError(f"Payload of {payload_len} bytes is not a J payload")
+    k = body // (_J_PAIR_BYTES + J_BLOCK_BYTES)
+    if k > int(n) * (int(n) - 1) // 2:
+        raise ValueError(f"Payload holds {k} residue pairs; a {n}-wide matrix has fewer")
+    return k
+
+
+def pack_j_record(name, n, pairs, blocks, bitmask=b""):
+    """
+    Serialise the J blocks of a pair into a J shard record.
+
+    Parameters
+    ----------
+    `name` — str
+        Pair name
+    `n` — int
+        Width of the pair's score matrix (the full alignment width)
+    `pairs` — array of shape (K, 2)
+        0-based positions `(i, j)` of the residue pairs held, `i != j`, in any order
+    `blocks` — array of shape (K, 21, 21)
+        `J_ij` of each pair, rows the states of `i`; a pair given as `i > j`
+        is stored as `(j, i)` with its block transposed
+    `bitmask` — bytes (optional)
+        Saved-column bitmask, as in the pair's score record (default: `b""`)
+
+    Returns
+    -------
+    `bytes`
+        The complete record
+    """
+    n = int(n)
+    pairs = np.asarray(pairs, dtype=np.int64).reshape(-1, 2)
+    blocks = np.array(blocks, dtype=np.float16).reshape(-1, J_STATES, J_STATES)
+    if len(blocks) != len(pairs):
+        raise ValueError(f"{len(pairs)} residue pairs but {len(blocks)} J blocks")
+    i, j = pairs[:, 0].copy(), pairs[:, 1].copy()
+    if ((i < 0) | (j < 0) | (i >= n) | (j >= n)).any():
+        raise ValueError(f"Residue pair outside a {n}-wide matrix")
+    if (i == j).any():
+        raise ValueError("J couples two different positions")
+    flip = i > j
+    i[flip], j[flip] = j[flip], i[flip]
+    blocks[flip] = blocks[flip].transpose(0, 2, 1)
+    order = np.lexsort((j, i))
+    i, j, blocks = i[order], j[order], blocks[order]
+    if ((np.diff(i) == 0) & (np.diff(j) == 0)).any():
+        raise ValueError("A residue pair is given twice")
+    payload = (struct.pack("<I", len(i)) + np.stack([i, j], axis=1).astype('<u4').tobytes()
+               + blocks.astype('<f2').tobytes())
+    name_bytes = str(name).encode('utf-8')
+    bitmask = bytes(bitmask or b"")
+    header = MSV_HEADER.pack(MSV_MAGIC, MSV_VERSION, MSV_DTYPE_J_FLOAT16, n, len(name_bytes),
+                             len(bitmask), len(payload), zlib.crc32(payload) & 0xFFFFFFFF)
+    return header + name_bytes + bitmask + payload
+
+
+def _j_record_head(buf):
+    """`(n, name_len, mask_len, payload_len, crc, k)` of a J record header (its 32 bytes)."""
+    if len(buf) < MSV_HEADER_SIZE:
+        raise ValueError("Record is shorter than an msv header")
+    magic, version, dtype, n, name_len, mask_len, payload_len, crc = MSV_HEADER.unpack_from(buf, 0)
+    if magic != MSV_MAGIC:
+        raise ValueError(f"Record does not start with {MSV_MAGIC!r}")
+    if version != MSV_VERSION:
+        raise ValueError(f"Unsupported msv record version {version}")
+    if dtype != MSV_DTYPE_J_FLOAT16:
+        raise ValueError(f"Not a J record (payload dtype {dtype})")
+    return n, name_len, mask_len, payload_len, crc, j_record_pair_count(n, payload_len)
+
+
+def _j_pair_keys(pairs, n):
+    """`i * n + j` of each residue pair, checked to be i < j < n and strictly increasing."""
+    i, j = pairs[:, 0].astype(np.int64), pairs[:, 1].astype(np.int64)
+    keys = i * n + j
+    if len(keys) and ((i >= j).any() or (j >= n).any() or (np.diff(keys) <= 0).any()):
+        raise ValueError("J record's residue pairs are not sorted pairs i < j of the matrix")
+    return keys
+
+
+def unpack_j_record(buf, verify=True):
+    """
+    Parse one whole J record.
+
+    Returns
+    -------
+    `dict`
+        Keys `name`, `n`, `bitmask`, `saved_columns`, `lengthes`, `pairs`
+        (`(K, 2)` uint32) and `blocks` (`(K, 21, 21)` float16)
+    """
+    buf = memoryview(buf)
+    n, name_len, mask_len, payload_len, crc, k = _j_record_head(buf)
+    pos = MSV_HEADER_SIZE
+    name = bytes(buf[pos:pos + name_len]).decode('utf-8')
+    pos += name_len
+    bitmask = bytes(buf[pos:pos + mask_len])
+    pos += mask_len
+    payload = bytes(buf[pos:pos + payload_len])
+    if len(payload) != payload_len:
+        raise ValueError(f"J record for {name} is truncated")
+    if verify and (zlib.crc32(payload) & 0xFFFFFFFF) != crc:
+        raise ValueError(f"Checksum mismatch for the J record of {name}")
+    (stored_k,) = struct.unpack_from("<I", payload, 0)
+    if stored_k != k:
+        raise ValueError(f"J record for {name} says {stored_k} residue pairs but holds {k}")
+    pairs = np.frombuffer(payload, dtype='<u4', count=2 * k, offset=4).reshape(k, 2)
+    _j_pair_keys(pairs, n)
+    blocks = np.frombuffer(payload, dtype='<f2', offset=4 + _J_PAIR_BYTES * k).reshape(k, J_STATES, J_STATES)
+    saved_columns, lengthes = bitmask_to_saved_columns(bitmask)
+    return {'name': name, 'n': int(n), 'bitmask': bitmask, 'saved_columns': saved_columns,
+            'lengthes': lengthes, 'pairs': pairs, 'blocks': blocks}
+
+
+class JRecord(object):
+    """
+    One pair's J record, found through `J_file_id`, `J_offset` and `J_len`.
+
+    A record of up to `read_whole_max` bytes is read whole and its checksum
+    checked. A larger one is not: its header and pair list are read, and each
+    `Block()` then reads just its own 882 bytes.
+
+    Attributes: `name`, `n`, `saved_columns`, `lengthes`, `count` (residue
+    pairs held) and `complete` (every pair of the matrix is held).
+    """
+
+    def __init__(self, output_dir, prefix, file_id, offset, length, read_whole_max=J_READ_WHOLE_MAX_BYTES):
+        self.path = shard_path(output_dir, prefix, file_id)
+        offset, length = int(offset), int(length)
+        with open(self.path, 'rb') as f:
+            f.seek(offset)
+            if length <= read_whole_max:
+                buf = f.read(length)
+                if len(buf) != length:
+                    raise ValueError(f"Shard {self.path} holds {len(buf)} bytes at offset {offset}, "
+                                     f"expected {length}")
+                record = unpack_j_record(buf)
+                n, k = record['n'], len(record['pairs'])
+                name, bitmask, pairs = record['name'], record['bitmask'], record['pairs']
+                self._blocks = record['blocks']
+            else:
+                head = f.read(MSV_HEADER_SIZE)
+                n, name_len, mask_len, payload_len, _, k = _j_record_head(head)
+                if MSV_HEADER_SIZE + name_len + mask_len + payload_len != length:
+                    raise ValueError(f"J record at offset {offset} of {self.path} is not {length} bytes")
+                rest = f.read(name_len + mask_len + 4)
+                if len(rest) != name_len + mask_len + 4:
+                    raise ValueError(f"J record at offset {offset} of {self.path} is truncated")
+                name = rest[:name_len].decode('utf-8')
+                bitmask = rest[name_len:name_len + mask_len]
+                (stored_k,) = struct.unpack_from("<I", rest, name_len + mask_len)
+                if stored_k != k:
+                    raise ValueError(f"J record for {name} says {stored_k} residue pairs but holds {k}")
+                pairs_at = offset + MSV_HEADER_SIZE + name_len + mask_len + 4
+                self._blocks_at = pairs_at + _J_PAIR_BYTES * k
+                self._blocks = None
+                pairs = None
+                if k != n * (n - 1) // 2:
+                    raw = os.pread(f.fileno(), _J_PAIR_BYTES * k, pairs_at)
+                    if len(raw) != _J_PAIR_BYTES * k:
+                        raise ValueError(f"J record for {name} is truncated")
+                    pairs = np.frombuffer(raw, dtype='<u4').reshape(k, 2)
+        self.name, self.n, self.count = name, int(n), int(k)
+        self.complete = self.count == self.n * (self.n - 1) // 2
+        self.saved_columns, self.lengthes = bitmask_to_saved_columns(bitmask)
+        self._keys = None if pairs is None else _j_pair_keys(pairs, self.n)
+
+    def __len__(self):
+        return self.count
+
+    def _index(self, i, j):
+        """Where the block of positions i < j sits in the record, or None if it is not held."""
+        if self._keys is None:          # every pair, in row-major order
+            return i * self.n - i * (i + 1) // 2 + (j - i - 1)
+        at = int(np.searchsorted(self._keys, i * self.n + j))
+        return at if at < len(self._keys) and self._keys[at] == i * self.n + j else None
+
+    def Block(self, i, j):
+        """
+        `J_ij` of two positions of the score matrix (0-based).
+
+        Returns
+        -------
+        `numpy.ndarray`
+            `(21, 21)` float array, rows the states of `i`; all NaN when the
+            record does not hold this residue pair
+        """
+        i, j = int(i), int(j)
+        if not (0 <= i < self.n and 0 <= j < self.n):
+            raise ValueError(f"Position outside the {self.n}-wide matrix of {self.name}")
+        if i == j:
+            raise ValueError("J couples two different positions; pick two different residues")
+        lo, hi = min(i, j), max(i, j)
+        at = self._index(lo, hi)
+        if at is None:
+            return np.full((J_STATES, J_STATES), np.nan)
+        if self._blocks is not None:
+            block = self._blocks[at]
+        else:
+            with open(self.path, 'rb') as f:
+                raw = os.pread(f.fileno(), J_BLOCK_BYTES, self._blocks_at + at * J_BLOCK_BYTES)
+            if len(raw) != J_BLOCK_BYTES:
+                raise ValueError(f"J record for {self.name} is truncated")
+            block = np.frombuffer(raw, dtype='<f2').reshape(J_STATES, J_STATES)
+        block = block.astype(np.float64)
+        return block if i < j else block.T
 
 
 def scan_shard(path, verify=True):

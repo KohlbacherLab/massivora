@@ -33,6 +33,8 @@ dependencies = [
 cuda12 = ["cupy-cuda12x"]
 cuda13 = ["cupy-cuda13x"]
 dev = ["pytest", "scikit-build-core", "pybind11"]
+# `massivora webview`
+web = ["dash>=2.17", "dash-bootstrap-components>=1.6", "Flask-Caching>=2.0"]
 
 [project.scripts]
 massivora = "massivora:massivora"

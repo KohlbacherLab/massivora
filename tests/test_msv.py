@@ -26,8 +26,10 @@ import pytest
 from massivora import utils
 from massivora.alignment import BinaryAlignment
 from massivora.db import STATUS, create_job_db
-from massivora.utils import (MSV_HEADER, MSV_HEADER_SIZE, MSV_MAGIC, MSV_MAX_SHARDS,
-                             ShardWriter, bitmask_to_saved_columns,
+from massivora.utils import (J_BLOCK_BYTES, MSV_DTYPE_J_FLOAT16, MSV_HEADER, MSV_HEADER_SIZE,
+                             MSV_MAGIC, MSV_MAX_SHARDS, JRecord, ShardWriter,
+                             bitmask_to_saved_columns, j_record_pair_count, j_shard_prefix,
+                             pack_j_record, unpack_j_record,
                              matrix_from_upper_triangle, pack_score_record,
                              read_score_record, saved_columns_to_bitmask, scan_shard,
                              scan_shard_headers, shard_name, shard_path,
@@ -1593,3 +1595,109 @@ def test_massiveilance_leaves_pairs_of_live_jobs_alone(tmp_path, massiveilance, 
 
     row = _couplings(tmp_path)['A0-B0']
     assert row['status'] == STATUS['RUNNING'] and row['job_id'] == _DEAD_JOB
+
+
+# ---------------------------------------------------------------------------
+# J records
+# ---------------------------------------------------------------------------
+
+def _j_blocks(k, seed=0):
+    return (np.random.default_rng(seed).standard_normal((k, 21, 21)) * 0.1).astype(np.float16)
+
+
+def test_j_record_layout():
+    bitmask = saved_columns_to_bitmask([[0, 2], [1]], [3, 2])
+    blocks = _j_blocks(2)
+    record = pack_j_record('A-B', 5, [(0, 4), (1, 3)], blocks, bitmask)
+    magic, version, dtype, n, name_len, mask_len, payload_len, crc = MSV_HEADER.unpack_from(record)
+    assert (magic, version, dtype, n) == (MSV_MAGIC, 1, MSV_DTYPE_J_FLOAT16, 5)
+    assert (name_len, mask_len) == (3, len(bitmask))
+    assert payload_len == 4 + 2 * (8 + J_BLOCK_BYTES) == len(record) - MSV_HEADER_SIZE - 3 - len(bitmask)
+    payload = record[-payload_len:]
+    assert crc == zlib.crc32(payload) & 0xFFFFFFFF
+    assert struct.unpack_from('<5I', payload) == (2, 0, 4, 1, 3)         # K, then sorted (i, j)
+    assert payload[4 + 2 * 8:] == blocks.astype('<f2').tobytes()
+    assert j_record_pair_count(5, payload_len) == 2
+
+
+def test_j_record_round_trip_sorts_and_flips_pairs():
+    blocks = _j_blocks(3)
+    record = unpack_j_record(pack_j_record('A-B', 6, [(4, 1), (0, 5), (0, 2)], blocks))
+    assert record['name'] == 'A-B' and record['n'] == 6
+    assert record['pairs'].tolist() == [[0, 2], [0, 5], [1, 4]]
+    assert np.array_equal(record['blocks'][0], blocks[2]) and np.array_equal(record['blocks'][1], blocks[1])
+    assert np.array_equal(record['blocks'][2], blocks[0].T)          # (4, 1) is kept as (1, 4)
+
+
+@pytest.mark.parametrize('pairs, k, message', [
+    ([(1, 1)], 1, 'two different positions'),
+    ([(0, 6)], 1, 'outside'),
+    ([(0, 1), (1, 0)], 2, 'twice'),
+    ([(0, 1)], 2, '1 residue pairs but 2'),
+])
+def test_j_record_refuses_what_it_cannot_store(pairs, k, message):
+    with pytest.raises(ValueError, match=message):
+        pack_j_record('A-B', 6, pairs, _j_blocks(k))
+
+
+def test_j_and_score_records_turn_each_other_away():
+    j = pack_j_record('A-B', 4, [(0, 1)], _j_blocks(1))
+    score = pack_score_record('A-B', _symmetric(4))
+    with pytest.raises(ValueError, match='Unsupported msv payload dtype'):
+        unpack_score_record(j)
+    with pytest.raises(ValueError, match='Not a J record'):
+        unpack_j_record(score)
+    with pytest.raises(ValueError, match='not a J payload'):
+        j_record_pair_count(4, 4 + 8 + J_BLOCK_BYTES + 1)
+    with pytest.raises(ValueError, match='fewer'):
+        j_record_pair_count(2, 4 + 2 * (8 + J_BLOCK_BYTES))       # a 2-wide matrix has one pair
+
+
+def _j_shard(tmp_path, records):
+    """Write `records` to couplings_J_000.msv; return their (offset, length)."""
+    path = tmp_path / 'couplings_J_000.msv'
+    path.write_bytes(b''.join(records))
+    offsets = np.cumsum([0] + [len(r) for r in records])
+    return [(int(o), len(r)) for o, r in zip(offsets, records)]
+
+
+@pytest.mark.parametrize('read_whole_max', [utils.J_READ_WHOLE_MAX_BYTES, 0])
+def test_j_record_reads_held_blocks_and_nan_for_the_rest(tmp_path, read_whole_max):
+    n = 7
+    some = [(5, 2), (0, 6), (1, 3)]
+    every = [(i, j) for i in range(n) for j in range(i + 1, n)]
+    blocks_some, blocks_every = _j_blocks(len(some), 1), _j_blocks(len(every), 2)
+    bitmask = saved_columns_to_bitmask([[0, 1, 2], [0, 1, 3]], [3, 4])
+    (o1, l1), (o2, l2) = _j_shard(tmp_path, [
+        pack_score_record('X', _symmetric(3)),                    # anything may come before
+        pack_j_record('A-B', n, some, blocks_some, bitmask),
+        pack_j_record('A-C', n, every, blocks_every),
+    ])[1:]
+    record = JRecord(str(tmp_path), j_shard_prefix('couplings'), 0, o1, l1, read_whole_max=read_whole_max)
+    assert (record.name, record.n, len(record), record.complete) == ('A-B', n, 3, False)
+    assert record.saved_columns == [[0, 1, 2], [0, 1, 3]] and record.lengthes == [3, 4]
+    for (i, j), block in zip(some, blocks_some):
+        assert np.array_equal(record.Block(i, j), block.astype(float))
+        assert np.array_equal(record.Block(j, i), block.astype(float).T)
+    assert np.isnan(record.Block(0, 1)).all() and record.Block(0, 1).shape == (21, 21)
+    with pytest.raises(ValueError, match='two different'):
+        record.Block(3, 3)
+    with pytest.raises(ValueError, match='outside'):
+        record.Block(0, n)
+    record = JRecord(str(tmp_path), 'couplings_J', 0, o2, l2, read_whole_max=read_whole_max)
+    assert record.complete and len(record) == len(every)
+    for (i, j), block in zip(every, blocks_every):          # found by arithmetic when read in parts
+        assert np.array_equal(record.Block(j, i), block.astype(float).T)
+
+
+def test_a_j_record_read_whole_has_its_checksum_checked(tmp_path):
+    record = pack_j_record('A-B', 5, [(0, 4)], _j_blocks(1))
+    [(offset, length)] = _j_shard(tmp_path, [record])
+    _flip_byte(tmp_path / 'couplings_J_000.msv', length - 1)
+    with pytest.raises(ValueError, match='Checksum mismatch'):
+        JRecord(str(tmp_path), 'couplings_J', 0, offset, length)
+    # read block by block, a big record is not checked: the damaged value comes through
+    damaged = JRecord(str(tmp_path), 'couplings_J', 0, offset, length, read_whole_max=0)
+    assert not np.array_equal(damaged.Block(0, 4), _j_blocks(1)[0].astype(float))
+    with pytest.raises(ValueError, match='not 10 bytes'):
+        JRecord(str(tmp_path), 'couplings_J', 0, offset, 10, read_whole_max=0)
